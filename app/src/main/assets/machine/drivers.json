@@ -33,8 +33,12 @@
           "Parameters": {
             "BusType": 1,
             "DmaRemappingCompatible": 0,
-            "DisableCompletionPoll": 0,
-            "PollIntervalUs": 1000
+            "IoTimeoutValue": 60
+          },
+          "Parameters\\Device": {
+            "NumberOfRequests": 254,
+            "QueueDepth": 254,
+            "MaximumSGList": 255
           },
           "Parameters\\PnpInterface": {
             "5": 1

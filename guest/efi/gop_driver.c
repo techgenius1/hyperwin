@@ -3,6 +3,7 @@
 
 typedef uint64_t (*efi_install_protocol)(void **handle, const void *guid, uint32_t interface_type, void *interface);
 typedef uint64_t (*efi_allocate_pool)(uint32_t type, uint64_t size, void **out);
+typedef uint64_t (*efi_free_pool)(void *buffer);
 typedef uint64_t (*efi_output_string)(void *protocol, const uint16_t *string);
 
 struct efi_guid { uint32_t a; uint16_t b, c; uint8_t d[8]; };
@@ -174,22 +175,40 @@ static void apply_identity(void *bs, const struct hw_header *h)
 }
 
 /* ---- the boot logo (docs/BOOT-LOGO-PLAN.md) ----
- * The launcher icon, a fifth of the screen's height, centred left to right with its centre a third of the way down,
- * where Windows expects a firmware logo. A BGRT table tells Windows' boot manager it is there and gives it a copy as a
- * 24-bit bitmap; Windows then keeps it and draws only its spinning dots under it. */
+ * The launcher icon (or Google 'G' OEM logo on Pixel devices), a fifth of the screen's height, centred left to right
+ * with its centre a third of the way down, where Windows expects a firmware logo. A BGRT table tells Windows' boot
+ * manager it is there and gives it a copy as a 24-bit bitmap; Windows then keeps it and draws only its spinning dots
+ * under it. */
 static uint8_t *logo_bmp;               /* the BMP file BGRT points at, or 0 */
 static uint32_t logo_x, logo_y, logo_s;
+static int is_pixel_host;
+
+static int ascii_lower(int c) { return (c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c; }
+
+static int str_contains_ci(const char *hay, uint32_t hay_cap, const char *needle)
+{
+    uint32_t i, j;
+    if (!needle[0]) return 1;
+    for (i = 0; i < hay_cap && hay[i]; i++) {
+        for (j = 0; needle[j]; j++) {
+            if (i + j >= hay_cap || !hay[i + j]) break;
+            if (ascii_lower((uint8_t)hay[i + j]) != ascii_lower((uint8_t)needle[j])) break;
+        }
+        if (!needle[j]) return 1;
+    }
+    return 0;
+}
 
 /* The source sampled at (u, v) in 16.16 fixed point, bilinear: one colour channel. */
-static uint8_t logo_sample(uint64_t u, uint64_t v, uint32_t ch)
+static uint8_t logo_sample(const uint8_t *src_rgb, uint64_t u, uint64_t v, uint32_t ch)
 {
     uint32_t n = HYPERWIN_LOGO_SIZE, x0 = (uint32_t)(u >> 16), y0 = (uint32_t)(v >> 16), x1, y1, fx = u & 0xffff, fy = v & 0xffff;
     if (x0 >= n - 1) { x0 = n - 1; fx = 0; }
     if (y0 >= n - 1) { y0 = n - 1; fy = 0; }
     x1 = x0 + 1 < n ? x0 + 1 : x0;
     y1 = y0 + 1 < n ? y0 + 1 : y0;
-    uint64_t a = HyperwinLogo[(y0 * n + x0) * 3 + ch], b = HyperwinLogo[(y0 * n + x1) * 3 + ch];
-    uint64_t c = HyperwinLogo[(y1 * n + x0) * 3 + ch], d = HyperwinLogo[(y1 * n + x1) * 3 + ch];
+    uint64_t a = src_rgb[(y0 * n + x0) * 3 + ch], b = src_rgb[(y0 * n + x1) * 3 + ch];
+    uint64_t c = src_rgb[(y1 * n + x0) * 3 + ch], d = src_rgb[(y1 * n + x1) * 3 + ch];
     uint64_t top = a * (65536 - fx) + b * fx, bottom = c * (65536 - fx) + d * fx;
     return (uint8_t)((top * (65536 - fy) + bottom * fy) >> 32);
 }
@@ -198,13 +217,46 @@ static uint8_t logo_sample(uint64_t u, uint64_t v, uint32_t ch)
 static void logo_build(void)
 {
     efi_allocate_pool allocate = *(efi_allocate_pool *)((uint8_t *)boot_services + 24 + 5 * 8);
+    efi_free_pool free_pool = *(efi_free_pool *)((uint8_t *)boot_services + 24 + 6 * 8);
     uint32_t s = mode_info.height / 5, row, total, x, y;
+    const uint8_t *src_rgb = HyperwinLogo;
+    uint8_t *decoded = 0;
     if (s > mode_info.width * 2 / 5) s = mode_info.width * 2 / 5;
     if (s > HYPERWIN_LOGO_SIZE) s = HYPERWIN_LOGO_SIZE;
     if (s < 48) return;
+    if (is_pixel_host) {
+        const uint32_t px_total = HYPERWIN_LOGO_SIZE * HYPERWIN_LOGO_SIZE;
+        const uint32_t rgb_bytes = px_total * 3u;
+        if (!allocate(4 /* EfiBootServicesData */, rgb_bytes, (void **)&decoded) && decoded) {
+            uint32_t p = 0, out_px = 0;
+            while (p + 3u < GOOGLE_G_LOGO_RLE_SIZE && out_px < px_total) {
+                uint8_t run = GoogleGLogoRle[p];
+                uint8_t r = GoogleGLogoRle[p + 1u];
+                uint8_t g = GoogleGLogoRle[p + 2u];
+                uint8_t b = GoogleGLogoRle[p + 3u];
+                p += 4u;
+                if (!run) break;
+                while (run-- && out_px < px_total) {
+                    uint32_t off = out_px * 3u;
+                    decoded[off] = r;
+                    decoded[off + 1u] = g;
+                    decoded[off + 2u] = b;
+                    out_px++;
+                }
+            }
+            for (x = out_px * 3u; x < rgb_bytes; x++) decoded[x] = 0;
+            src_rgb = decoded;
+        } else {
+            decoded = 0;
+        }
+    }
     row = (s * 3 + 3) & ~3u;
     total = 54 + row * s;
-    if (allocate(4 /* EfiBootServicesData */, total, (void **)&logo_bmp) || !logo_bmp) { logo_bmp = 0; return; }
+    if (allocate(4 /* EfiBootServicesData */, total, (void **)&logo_bmp) || !logo_bmp) {
+        if (decoded) free_pool(decoded);
+        logo_bmp = 0;
+        return;
+    }
     for (x = 0; x < total; x++) logo_bmp[x] = 0;
     logo_bmp[0] = 'B'; logo_bmp[1] = 'M';
     *(uint32_t *)(void *)(logo_bmp + 2) = total;
@@ -220,11 +272,12 @@ static void logo_build(void)
         uint64_t v = ((uint64_t)y * HYPERWIN_LOGO_SIZE << 16) / s;
         for (x = 0; x < s; x++) {
             uint64_t u = ((uint64_t)x * HYPERWIN_LOGO_SIZE << 16) / s;
-            dst[x * 3] = logo_sample(u, v, 2);               /* BMP rows are blue, green, red */
-            dst[x * 3 + 1] = logo_sample(u, v, 1);
-            dst[x * 3 + 2] = logo_sample(u, v, 0);
+            dst[x * 3] = logo_sample(src_rgb, u, v, 2);       /* BMP rows are blue, green, red */
+            dst[x * 3 + 1] = logo_sample(src_rgb, u, v, 1);
+            dst[x * 3 + 2] = logo_sample(src_rgb, u, v, 0);
         }
     }
+    if (decoded) free_pool(decoded);
     logo_s = s;
     logo_x = (mode_info.width - s) / 2;
     logo_y = mode_info.height / 3 > s / 2 ? mode_info.height / 3 - s / 2 : 0;
@@ -280,6 +333,12 @@ static uint64_t logo_install_bgrt(void)
                           {'H', 'Y', 'P', 'E', 'R', 'W', 'I', 'N'}, 1, 0x4e575948 /* "HYWN" */, 1, 1, 1 /* shown */, 0 /* BMP */,
                           (uint64_t)logo_bmp, logo_x, logo_y};
     if (!logo_bmp) return EFI_UNSUPPORTED;
+    if (is_pixel_host) {
+        static const char oem[6] = {'G', 'O', 'O', 'G', 'L', 'E'};
+        static const char tbl[8] = {'P', 'I', 'X', 'E', 'L', ' ', ' ', ' '};
+        for (i = 0; i < 6; i++) t.oem_id[i] = oem[i];
+        for (i = 0; i < 8; i++) t.oem_table_id[i] = tbl[i];
+    }
     for (i = 0; i < sizeof t; i++) sum += ((const uint8_t *)&t)[i];
     t.checksum = (uint8_t)-sum;
     if (locate(&acpi_table_protocol_guid, 0, &acpi) || !acpi) return EFI_UNSUPPORTED;
@@ -383,6 +442,8 @@ uint64_t GopDriverEntry(void *image, void *system)
     }
     mode_info.width = mode_info.pixels_per_scanline = h->width;
     mode_info.height = h->height;
+    is_pixel_host = str_contains_ci(h->system_maker, sizeof(h->system_maker), "google") &&
+                    str_contains_ci(h->system_model, sizeof(h->system_model), "pixel");
     apply_identity(bs, h);
     acpi_status = HyperwinInstallAcpi(system);
     output(acpi_status == 0 ? "ACPI tables installed\r\n" : "ACPI table install failed\r\n");

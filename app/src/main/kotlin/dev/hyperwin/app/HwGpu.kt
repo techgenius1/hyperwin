@@ -43,8 +43,8 @@ object HwGpu {
     private const val STACK = "gpuStack"   // preference: one "1|id" or "0|id" line per entry, top first
     private const val OLD_DRIVER = "gpuDriver"
     private const val OPENGL_BACKEND = "openGlBackend"
-    private val shaderCacheFileName = Regex("[0-9a-f]{32}-[0-9a-f]{8}\\.bin")
-    private val shaderCacheTempName = Regex("[0-9a-f]{32}-[0-9a-f]{8}\\.bin\\.tmp")
+    private val shaderCacheFileName = Regex("[0-9a-f]{32}-[0-9a-f]{8}(?:-[a-z0-9]+)?\\.bin")
+    private val shaderCacheTempName = Regex("[0-9a-f]{32}-[0-9a-f]{8}(?:-[a-z0-9]+)?\\.bin\\.tmp")
     const val PHONE = "phone"
 
     const val OPENGL_ZINK = "zink"
@@ -88,6 +88,11 @@ object HwGpu {
         val isLayer get() = id in LAYER_LIBS || id.startsWith(ADDED)
         val builtIn get() = id in BUILT_IN
         val label get() = BUILT_IN[id] ?: id.removePrefix(ADDED).removeSuffix(".so")
+        fun displayLabel(ctx: Context): String = when (id) {
+            "bcn" -> ctx.getString(R.string.gpu_layer_bcn)
+            PHONE -> ctx.getString(R.string.gpu_driver_phone_default)
+            else -> label
+        }
         /** The library file name this layer is in the chain as; null for drivers. */
         val library get() = LAYER_LIBS[id] ?: if (id.startsWith(ADDED)) id.removePrefix(ADDED) else null
     }
@@ -249,7 +254,7 @@ object HwGpu {
     fun importDxvk(ctx: Context, uri: Uri): Pair<String?, String?> {
         val tmp = File(dxvkDir(ctx), ".incoming").apply { deleteRecursively(); mkdirs() }
         try {
-            val raw = ctx.contentResolver.openInputStream(uri) ?: return null to "That file could not be opened."
+            val raw = ctx.contentResolver.openInputStream(uri) ?: return null to ctx.getString(R.string.dxvk_import_open_failed)
             var libs = 0
             var hasDlls = false
             fun handleEntry(name: String, isDir: Boolean, writeTo: (File) -> Unit) {
@@ -310,13 +315,13 @@ object HwGpu {
             }
             val meta = runCatching { org.json.JSONObject(File(tmp, "meta.json").readText()) }.getOrNull()
                 ?: return null to if (hasDlls) {
-                    "That archive contains Windows DLLs, not an Android HwD3D build (libdxvk_*.so). Build one with gpu/host/hwd3d/build.sh."
+                    ctx.getString(R.string.dxvk_import_windows_dlls)
                 } else {
-                    "No meta.json in that archive. Make one with gpu/host/hwd3d/build.sh."
+                    ctx.getString(R.string.dxvk_import_no_meta)
                 }
             if (meta.optInt("abi") != DXVK_ABI)
-                return null to "Built for HwD3D ABI ${meta.optInt("abi")}; this app speaks $DXVK_ABI. Build it again with the app's patch."
-            if (libs == 0 || dxvkMeta(tmp) == null) return null to "That archive has no libdxvk_dxgi.so and libdxvk_d3d11.so."
+                return null to ctx.getString(R.string.dxvk_import_wrong_abi, meta.optInt("abi"), DXVK_ABI)
+            if (libs == 0 || dxvkMeta(tmp) == null) return null to ctx.getString(R.string.dxvk_import_missing_libs)
             val id = meta.optString("name", "dxvk").lowercase().replace(Regex("[^a-z0-9.]+"), "-").trim('-').ifEmpty { "dxvk" }
             val dest = File(dxvkDir(ctx), id)
             dest.deleteRecursively()
@@ -823,7 +828,7 @@ object HwGpu {
      */
     fun importLayer(ctx: Context, uri: Uri): Pair<String?, String?> {
         val shown = displayName(ctx, uri)
-        val bytes = ctx.contentResolver.openInputStream(uri)?.use { readLimited(it) } ?: return null to "That file could not be read."
+        val bytes = ctx.contentResolver.openInputStream(uri)?.use { readLimited(it) } ?: return null to ctx.getString(R.string.layer_import_read_failed)
         var library = File(shown).name
         var so = bytes
         var meta: org.json.JSONObject? = null
@@ -837,35 +842,35 @@ object HwGpu {
                     if (e.isDirectory) continue
                     if (base == "meta.json") meta = runCatching { org.json.JSONObject(zip.readBytes().decodeToString()) }.getOrNull()
                     else if (base.endsWith(".json", ignoreCase = true)) {
-                        val candidate = readLimited(zip) ?: return null to "That zip is too big."
+                        val candidate = readLimited(zip) ?: return null to ctx.getString(R.string.layer_import_zip_too_big)
                         val isManifest = runCatching {
                             org.json.JSONObject(candidate.decodeToString()).optJSONObject("layer") != null
                         }.getOrDefault(false)
                         if (isManifest) manifestBytes = if (manifestBytes == null) candidate else null
                     }
-                    else if (base.endsWith(".so")) found[base] = readLimited(zip) ?: return null to "That zip is too big."
+                    else if (base.endsWith(".so")) found[base] = readLimited(zip) ?: return null to ctx.getString(R.string.layer_import_zip_too_big)
                 }
             }
             val pick = found.keys.filter { it.startsWith("libvulkan_") }.ifEmpty { found.keys.toList() }
-            if (pick.size != 1) return null to if (pick.isEmpty()) "That zip has no .so file." else "That zip holds more than one layer."
+            if (pick.size != 1) return null to if (pick.isEmpty()) ctx.getString(R.string.layer_import_zip_no_so) else ctx.getString(R.string.layer_import_zip_multiple_layers)
             library = pick[0]
             so = found.getValue(library)
         }
-        if (!Regex("[A-Za-z0-9._-]+\\.so").matches(library)) return null to "A layer is a .so file."
-        if (library in RESERVED_LIBS) return null to "$library is a name the app keeps for itself."
-        if (drivers(ctx).any { it.name == library }) return null to "A driver file already has the name $library."
-        val exports = arm64Exports(so) ?: return null to "That is not an arm64 Android library."
+        if (!Regex("[A-Za-z0-9._-]+\\.so").matches(library)) return null to ctx.getString(R.string.layer_import_not_so)
+        if (library in RESERVED_LIBS) return null to ctx.getString(R.string.layer_import_reserved_name, library)
+        if (drivers(ctx).any { it.name == library }) return null to ctx.getString(R.string.layer_import_driver_conflict, library)
+        val exports = arm64Exports(so) ?: return null to ctx.getString(R.string.layer_import_not_arm64)
         // Either one of HyperWin's wrappers, or a standard layer described by a manifest in the zip.
         val standard = if (isWrapper(so)) null else manifestBytes?.let { standardManifest(it) }
         if (standard == null) {
-            if ("vk_icdGetInstanceProcAddr" !in exports) return null to "That library has no vk_icdGetInstanceProcAddr."
-            if (!isWrapper(so)) return null to "That library does not follow HyperWin's layer chain."
+            if ("vk_icdGetInstanceProcAddr" !in exports) return null to ctx.getString(R.string.layer_import_no_icd_symbol)
+            if (!isWrapper(so)) return null to ctx.getString(R.string.layer_import_not_wrapper)
         } else {
             val layer = standard.getJSONObject("layer")
             val functions = layer.optJSONObject("functions")
             for (name in listOf("vkGetInstanceProcAddr", "vkGetDeviceProcAddr")) {
                 val symbol = functions?.optString(name)?.ifEmpty { null } ?: name
-                if (symbol !in exports) return null to "That layer library does not export $symbol."
+                if (symbol !in exports) return null to ctx.getString(R.string.layer_import_missing_symbol, symbol)
             }
             // Stored under this name, whatever the manifest called it. No "./": the text written back escapes slashes,
             // and the wrapper reads the value as it stands.
@@ -884,7 +889,7 @@ object HwGpu {
         manifestBytes?.let { File(tmp, "manifest.json").writeBytes(it) }
         val dest = File(layersDir(ctx), stem)
         dest.deleteRecursively()
-        if (!tmp.renameTo(dest)) return null to "The layer could not be stored."
+        if (!tmp.renameTo(dest)) return null to ctx.getString(R.string.layer_import_store_failed)
         val id = LAYER_LIBS.entries.firstOrNull { it.value == library }?.key ?: (ADDED + library)
         saveStack(ctx, stack(ctx).map { if (it.id == id) it.copy(on = true) else it })
         return id to null
@@ -930,9 +935,9 @@ object HwGpu {
     /** "Vortek over Phone default": the layers that are on, top first, then the driver. */
     fun describe(ctx: Context): String {
         val on = stack(ctx).filter { it.on }
-        val layers = on.filter { it.isLayer }.joinToString(" + ") { it.label }
-        val driver = on.first { !it.isLayer }.label
-        return if (layers.isEmpty()) driver else "$layers over $driver"
+        val layers = on.filter { it.isLayer }.joinToString(" + ") { it.displayLabel(ctx) }
+        val driver = on.first { !it.isLayer }.displayLabel(ctx)
+        return if (layers.isEmpty()) driver else ctx.getString(R.string.gpu_describe_over, layers, driver)
     }
 
     /** Where the driver wrapper keeps compiled shaders, one cache file per driver and game. */
@@ -946,7 +951,7 @@ object HwGpu {
             .sumOf { it.length() }
 
         val sharedBytes = root.listFiles()?.filter { it.isFile && shaderCacheFileName.matches(it.name) }?.sumOf { it.length() } ?: 0L
-        if (sharedBytes > 0) entries += ShaderCacheEntry("shared", "Shared", sharedBytes, shared = true)
+        if (sharedBytes > 0) entries += ShaderCacheEntry("shared", ctx.getString(R.string.shader_cache_shared_name), sharedBytes, shared = true)
 
         File(root, "games").listFiles()?.filter { it.isDirectory && it.name.matches(Regex("[0-9a-f]{64}")) }
             ?.forEach { dir ->
@@ -968,12 +973,12 @@ object HwGpu {
         val entries = shaderCacheEntries(ctx)
         if (entries.isEmpty()) return null
         val mb = entries.sumOf { it.bytes } / (1 shl 20)
-        val size = if (mb > 0) "$mb MB" else "under 1 MB"
+        val size = if (mb > 0) ctx.getString(R.string.size_mb, mb.toInt()) else ctx.getString(R.string.size_under_1mb)
         val games = entries.count { !it.shared }
         val shared = entries.any { it.shared }
         val parts = mutableListOf(size)
-        if (games > 0) parts += "$games ${if (games == 1) "game" else "games"}"
-        if (shared) parts += "Shared"
+        if (games > 0) parts += if (games == 1) ctx.getString(R.string.gpu_games_single) else ctx.getString(R.string.gpu_games_plural, games)
+        if (shared) parts += ctx.getString(R.string.shader_cache_shared_name)
         return parts.joinToString(" · ")
     }
 
@@ -1008,16 +1013,33 @@ object HwGpu {
         return ok
     }
 
+    private val isPowerVr: Boolean by lazy {
+        val vulkan = sysProp("ro.hardware.vulkan").lowercase()
+        val egl = sysProp("ro.hardware.egl").lowercase()
+        val soc = (if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else "").lowercase()
+        val hasVendorLib = runCatching {
+            File("/vendor/lib64/hw").listFiles()?.any { f ->
+                val n = f.name.lowercase()
+                n.contains("powervr") || n.contains("img")
+            } == true
+        }.getOrDefault(false)
+        vulkan.contains("powervr") || vulkan.contains("imagination") || vulkan.contains("pvr") ||
+            egl.contains("powervr") || egl.contains("imagination") || egl.contains("pvr") ||
+            soc.contains("tensor g5") || hasVendorLib
+    }
+
+    private fun sysProp(key: String, default: String = ""): String = runCatching {
+        Class.forName("android.os.SystemProperties").getMethod("get", String::class.java, String::class.java)
+            .invoke(null, key, default) as String
+    }.getOrDefault(default)
+
     /** Vulkan wrapper and driver environment used by the direct HwD3D channel. */
     private fun env(ctx: Context, games: Boolean): Bundle {
         val on = if (games) stack(ctx).filter { it.on } else emptyList()
         val layers = on.filter { it.isLayer }.map { it.library!! }.toMutableList()
         // Triggered Vulkan capture: when debug.hwgpu.vkcap names a game (e.g. "borderlands"),
         // insert libvulkan_vkcap.so at the top of the chain (right below DXVK, above MaliVK).
-        val vkcap = if (games) runCatching {
-            Class.forName("android.os.SystemProperties").getMethod("get", String::class.java, String::class.java)
-                .invoke(null, "debug.hwgpu.vkcap", "") as String
-        }.getOrDefault("") else ""
+        val vkcap = if (games) sysProp("debug.hwgpu.vkcap") else ""
         if (vkcap.isNotEmpty()) layers.add(0, "libvulkan_vkcap.so")
         val driver = if (games) on.first { !it.isLayer }.id.let { if (it == PHONE) null else File(driverDir(ctx), it) } else null
         return Bundle().apply {
@@ -1048,10 +1070,7 @@ object HwGpu {
                 putString("HWGPU_VK_STRICT", "1")
                 // OpenGL selection is scoped to :games, never DWM's desktop renderer.
                 putString("HWGPU_OPENGL_BACKEND", openGlBackend(ctx))
-                val openGlIcd = runCatching {
-                    Class.forName("android.os.SystemProperties").getMethod("get", String::class.java, String::class.java)
-                        .invoke(null, "debug.hwgpu.opengl_icd", "") as String
-                }.getOrDefault("")
+                val openGlIcd = sysProp("debug.hwgpu.opengl_icd")
                 if (openGlIcd.isNotEmpty()) putString("HWGPU_OPENGL_ICD", openGlIcd)
                 writeFsrLive(ctx)
                 putString("HWGPU_FSR_LIVE", fsrLiveFile(ctx).absolutePath)
@@ -1065,8 +1084,17 @@ object HwGpu {
             // Touched while Windows' screen reaches the scanout layer; DisplayWatchdog reads its time.
             putString("HWGPU_SCREEN_FLAG", DisplayWatchdog.flagFile(ctx).absolutePath)
             if (driver != null) putString("HWGPU_VK_DRIVER", driver.absolutePath)
+            else if (games && isPowerVr && sysProp("debug.hwgpu.pvr_compat") != "0") putString("HWGPU_VK_DRIVER", "libvulkan.so")
             if (games) on.filter { it.isLayer }.forEach { entry ->
                 LayerSettings.environment(ctx, entry).forEach { (name, value) -> putString(name, value) }
+            }
+            if (isPowerVr && sysProp("debug.hwgpu.pvr_compat") != "0") {
+                val pvrDxvk = "dxvk.tilerMode = False; d3d11.relaxedBarriers = False; " +
+                    "d3d11.relaxedGraphicsBarriers = False; d3d11.ignoreGraphicsBarriers = False; " +
+                    "dxvk.zeroMappedMemory = True; d3d11.enableRtOutputNanFixup = True; " +
+                    "d3d11.constantBufferRangeCheck = True; d3d11.floatControls = False"
+                val prev = getString("DXVK_CONFIG")
+                putString("DXVK_CONFIG", if (prev.isNullOrBlank()) pvrDxvk else "$pvrDxvk; $prev")
             }
             // adb shell setprop log.tag.hwgpu DEBUG: the server logs every guest request.
             if (Log.isLoggable("hwgpu", Log.DEBUG)) putString("HWGPU_TRACE", "1")

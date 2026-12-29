@@ -38,7 +38,8 @@ object GuestAgent {
     private const val CURSOR = 14
     private const val KEYBOARD = 15
     private const val SESSION_LOCK = 16
-    private const val VERSION = 8
+    private const val BATTERY = 17
+    private const val VERSION = 9
     const val ACTION_EXEC = "dev.hyperwin.app.EXEC"
     const val ACTION_SHAPE = "dev.hyperwin.app.SHAPE"
     const val ACTION_PUSH = "dev.hyperwin.app.PUSH"
@@ -51,7 +52,7 @@ object GuestAgent {
     /** Debug builds: --es backend zink|gladio switches the phone-side OpenGL backend and restarts :games. */
     const val ACTION_OPENGL = "dev.hyperwin.app.OPENGL"
 
-    private val writeLock = Any()
+    private var writeBuf = ByteArray(4096)
     @Volatile private var vm: Any? = null
     @Volatile private var out: FileOutputStream? = null
     @Volatile private var net: GuestNet? = null
@@ -224,14 +225,21 @@ object GuestAgent {
                 appContext?.let { DisplayWatchdog.agentUp(it); ExperimentalCpuPerformance.sync(it) }
                 UsbBridge.agentUp()
                 // A boot cut short (the app closed, the phone low on memory) must not send Windows
-                // into its recovery screens, which this VM cannot run. Cheap to repeat each start.
-                exec("cmd /c bcdedit /set {current} recoveryenabled no & bcdedit /set {current} bootstatuspolicy ignoreallfailures")
+                // into its recovery screens, which this VM cannot run. Applied once via storage_tune_v4.ok.
                 val mhz = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(AvfPlan.hostCpuMhz()).array()
                 if (agentVersion >= 3 && AvfPlan.hostCpuMhz() > 0) send(CPU_MHZ, mhz, 4)
+                if (agentVersion >= 9) notifyBatteryChanged()
                 // Windows' HyperWin files follow this app: checked at every start, installed in Windows.
                 val ctx = appContext
                 if (agentVersion >= VERSION && ctx != null && syncing.compareAndSet(false, true)) {
-                    Thread({ try { syncDrivers(ctx) } finally { syncing.set(false) } }, "hw-driver-sync").apply { isDaemon = true; start() }
+                    Thread({
+                        try {
+                            Thread.sleep(5000L)
+                            if (connected) syncDrivers(ctx)
+                        } finally {
+                            syncing.set(false)
+                        }
+                    }, "hw-driver-sync").apply { isDaemon = true; start() }
                 }
             }
             CURSOR -> if (len >= 1) onCursor?.invoke(buf[0].toInt() != 0)
@@ -257,13 +265,25 @@ object GuestAgent {
 
     private fun le32(b: ByteArray, o: Int) = ByteBuffer.wrap(b, o, 4).order(ByteOrder.LITTLE_ENDIAN).int
 
+    private val writeLock = Any()
+
+    /** Pokes the guest agent to immediately refresh Windows' battery/AC state from HW_BATTERY. */
+    fun notifyBatteryChanged() {
+        if (connected && agentVersion >= 9) send(BATTERY, ByteArray(1), 1)
+    }
+
     private fun send(type: Int, payload: ByteArray, len: Int) {
         val o = out ?: return
-        val frame = ByteArray(5 + len)
-        ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN).putInt(len).put(type.toByte())
-        System.arraycopy(payload, 0, frame, 5, len)
         synchronized(writeLock) {
-            try { o.write(frame) } catch (e: Exception) { runCatching { o.close() } }
+            val need = 5 + len
+            if (writeBuf.size < need) writeBuf = ByteArray(need.coerceAtLeast(writeBuf.size * 2))
+            writeBuf[0] = (len and 0xff).toByte()
+            writeBuf[1] = ((len ushr 8) and 0xff).toByte()
+            writeBuf[2] = ((len ushr 16) and 0xff).toByte()
+            writeBuf[3] = ((len ushr 24) and 0xff).toByte()
+            writeBuf[4] = type.toByte()
+            if (len > 0) System.arraycopy(payload, 0, writeBuf, 5, len)
+            try { o.write(writeBuf, 0, need) } catch (e: Exception) { runCatching { o.close() } }
         }
     }
 
@@ -334,14 +354,215 @@ object GuestAgent {
             if (on) "del /q C:\\HyperWin\\gpu\\$name 2>nul" else "(echo 1> C:\\HyperWin\\gpu\\$name)"
         // Without wanted.txt the Manager has nothing to call out of date.
         val wanted = if (p.getBoolean(PREF_UPDATES, true)) "" else " & del /q C:\\HyperWin\\gpu\\wanted.txt 2>nul"
-        // Windows takes the phone's virtual disk for a hard drive and tidies it by moving files about: work and heat
-        // for nothing, and a risk if the power goes. Off at every start (an update of Windows may bring it back);
-        // TRIM of deleted files stays on. `schtasks /change /tn \\Microsoft\\Windows\\Defrag\\ScheduledDefrag /enable` undoes it.
-        // Windows now sees the phone's battery. "On battery" it would blank the screen and try to sleep: never.
-        val stayAwake = "powercfg /change monitor-timeout-dc 0 & powercfg /change standby-timeout-dc 0 & " +
-            "powercfg /change hibernate-timeout-dc 0"
-        val noTidy = "schtasks /change /tn \\Microsoft\\Windows\\Defrag\\ScheduledDefrag /disable >nul 2>&1"
-        exec("cmd /c ${marker("updates.off", p.getBoolean(PREF_UPDATES, true))} & ${marker("screen.off", p.getBoolean(PREF_SCREEN, true))} & del /q C:\\HyperWin\\gpu\\gamemode.on 2>nul$wanted & $noTidy & $stayAwake")
+        exec("cmd /c ${marker("updates.off", p.getBoolean(PREF_UPDATES, true))} & ${marker("screen.off", p.getBoolean(PREF_SCREEN, true))} & del /q C:\\HyperWin\\gpu\\gamemode.on 2>nul$wanted")
+    }
+
+    /**
+     * Tunes Windows storage for crosvm/virtio-blk backed by flash storage and trims boot-time overhead:
+     * write caching + deeper StorPort queue, disabled boot-stalling stubs (uiomap, unused UMDF display),
+     * fixed pagefile, Defender exclusion for C:\HyperWin, and disabled Edge pre-launch.
+     */
+    private fun tuneStorage() {
+        if (run("cmd /c if exist C:\\HyperWin\\storage_tune_v5.ok (exit 0) else (exit 1)", 10).first == 0) return
+        val d = '$'
+        val script = """
+${d}ErrorActionPreference = 'SilentlyContinue'
+${d}reboot = ${d}false
+Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Enum\SCSI' | ForEach-Object {
+  Get-ChildItem ${d}_.PSPath | ForEach-Object {
+    ${d}dp = Join-Path ${d}_.PSPath 'Device Parameters\Disk'
+    if (-not (Test-Path ${d}dp)) { New-Item -Path ${d}dp -Force | Out-Null }
+    ${d}curCache = (Get-ItemProperty -Path ${d}dp -Name 'UserWriteCacheSetting').UserWriteCacheSetting
+    if (${d}curCache -ne 1) { Set-ItemProperty -Path ${d}dp -Name 'UserWriteCacheSetting' -Type DWord -Value 1 }
+    ${d}curProt = (Get-ItemProperty -Path ${d}dp -Name 'CacheIsPowerProtected').CacheIsPowerProtected
+    if (${d}curProt -ne 1) {
+      Set-ItemProperty -Path ${d}dp -Name 'CacheIsPowerProtected' -Type DWord -Value 1
+      ${d}reboot = ${d}true
+    }
+  }
+}
+${d}vDev = 'HKLM:\SYSTEM\CurrentControlSet\Services\viostor\Parameters\Device'
+if (-not (Test-Path ${d}vDev)) { New-Item -Path ${d}vDev -Force | Out-Null }
+foreach (${d}kv in @(@{N='NumberOfRequests';V=254}, @{N='QueueDepth';V=254}, @{N='MaximumSGList';V=255})) {
+  ${d}cur = (Get-ItemProperty -Path ${d}vDev -Name ${d}kv.N).(${d}kv.N)
+  if (${d}cur -ne ${d}kv.V) {
+    Set-ItemProperty -Path ${d}vDev -Name ${d}kv.N -Type DWord -Value ${d}kv.V
+    ${d}reboot = ${d}true
+  }
+}
+${d}vPar = 'HKLM:\SYSTEM\CurrentControlSet\Services\viostor\Parameters'
+if (-not (Test-Path ${d}vPar)) { New-Item -Path ${d}vPar -Force | Out-Null }
+Set-ItemProperty -Path ${d}vPar -Name 'IoTimeoutValue' -Type DWord -Value 60
+${d}diskSvc = 'HKLM:\SYSTEM\CurrentControlSet\Services\Disk'
+if (Test-Path ${d}diskSvc) { Set-ItemProperty -Path ${d}diskSvc -Name 'TimeOutValue' -Type DWord -Value 60 }
+fsutil behavior set disablelastaccess 1 | Out-Null
+fsutil behavior set disable8dot3 1 | Out-Null
+fsutil behavior set memoryusage 2 | Out-Null
+fsutil behavior set disabledeletenotify 0 | Out-Null
+fsutil behavior set mftzone 2 | Out-Null
+${d}pf = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters'
+if (Test-Path ${d}pf) {
+  Set-ItemProperty -Path ${d}pf -Name 'EnablePrefetcher' -Type DWord -Value 0
+  Set-ItemProperty -Path ${d}pf -Name 'EnableSuperfetch' -Type DWord -Value 0
+}
+${d}mm = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management'
+if (Test-Path ${d}mm) {
+  Set-ItemProperty -Path ${d}mm -Name 'PagingFiles' -Type MultiString -Value @('C:\pagefile.sys 1024 4096')
+}
+${d}rb = 'HKLM:\SYSTEM\CurrentControlSet\Control\WMI\Autologger\ReadyBoot'
+if (Test-Path ${d}rb) { Set-ItemProperty -Path ${d}rb -Name 'Start' -Type DWord -Value 0 }
+sc.exe config SysMain start= disabled | Out-Null
+sc.exe stop SysMain | Out-Null
+sc.exe config WSearch start= disabled | Out-Null
+sc.exe stop WSearch | Out-Null
+sc.exe config defragsvc start= disabled | Out-Null
+sc.exe stop defragsvc | Out-Null
+sc.exe config DiagTrack start= disabled | Out-Null
+sc.exe stop DiagTrack | Out-Null
+sc.exe config WerSvc start= disabled | Out-Null
+sc.exe stop WerSvc | Out-Null
+sc.exe config uiomap start= disabled | Out-Null
+${d}triton = Get-PnpDevice -InstanceId 'ACPI\HWGP0001\0' -ErrorAction SilentlyContinue
+if (${d}triton -and ${d}triton.Status -eq 'OK') {
+  pnputil /disable-device 'ROOT\DISPLAY\0000' | Out-Null
+}
+Add-MpPreference -ExclusionPath 'C:\HyperWin' -ErrorAction SilentlyContinue | Out-Null
+Set-MpPreference -ScanAvgCPULoadFactor 20 -DisableArchiveScanning ${d}true -ErrorAction SilentlyContinue | Out-Null
+${d}edgePol = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge'
+if (-not (Test-Path ${d}edgePol)) { New-Item -Path ${d}edgePol -Force | Out-Null }
+Set-ItemProperty -Path ${d}edgePol -Name 'StartupBoostEnabled' -Type DWord -Value 0
+Set-ItemProperty -Path ${d}edgePol -Name 'BackgroundModeEnabled' -Type DWord -Value 0
+bcdedit /set '{bootmgr}' timeout 0 | Out-Null
+bcdedit /set '{current}' bootlog no | Out-Null
+bcdedit /set '{current}' recoveryenabled no | Out-Null
+bcdedit /set '{current}' bootstatuspolicy ignoreallfailures | Out-Null
+powercfg /h off | Out-Null
+powercfg /setactive SCHEME_BALANCED | Out-Null
+powercfg /change monitor-timeout-dc 0 | Out-Null
+powercfg /change standby-timeout-dc 0 | Out-Null
+powercfg /change hibernate-timeout-dc 0 | Out-Null
+${d}ser = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Serialize'
+if (-not (Test-Path ${d}ser)) { New-Item -Path ${d}ser -Force | Out-Null }
+Set-ItemProperty -Path ${d}ser -Name 'StartupDelayInMSec' -Type DWord -Value 0
+schtasks.exe /Change /TN '\Microsoft\Windows\Defrag\ScheduledDefrag' /Disable | Out-Null
+schtasks.exe /Change /TN '\Microsoft\Windows\DiskDiagnostic\Microsoft-Windows-DiskDiagnosticDataCollector' /Disable | Out-Null
+schtasks.exe /Change /TN '\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser' /Disable | Out-Null
+Set-Content -Path 'C:\HyperWin\storage_tune_v5.ok' -Value 'v5' -Encoding Ascii
+if (${d}reboot) { Write-Output 'REBOOT_NEEDED' }
+""".trimIndent()
+        val encoded = android.util.Base64.encodeToString(script.toByteArray(Charsets.UTF_16LE), android.util.Base64.NO_WRAP)
+        val (rc, out) = run("powershell -NoProfile -EncodedCommand $encoded", 60)
+        if (rc == 0 && out.contains("REBOOT_NEEDED")) {
+            Log.i(TAG, "storage write-cache/queue tuning applied; restart Windows for full effect")
+            guestRebootNeeded = true
+            onGuestRebootNeeded?.invoke()
+        } else if (rc != 0) {
+            Log.w(TAG, "storage tuning exited $rc: $out")
+        }
+    }
+
+    /**
+     * Replaces the hidden L3 Wintun + SwitchTeam workaround with a real NDIS 6.30 L2 Ethernet adapter
+     * (`tap0901`) marked as physical Ethernet (`*IfType=6`, `Characteristics=4`) so Task Manager displays
+     * live send/receive graphs and WinINet works natively, and configures Delivery Optimization + BITS
+     * for unthrottled HTTP-only Windows Update downloads.
+     */
+    private fun tuneNetwork(ctx: Context) {
+        if (run("cmd /c if exist C:\\HyperWin\\net_tune_v6.ok (exit 0) else (exit 1)", 10).first == 0) return
+        val netDir = "C:\\HyperWin\\gpu\\hwnet"
+        run("cmd /c mkdir \"$netDir\" 2>nul")
+        for (name in listOf("tap0901.sys", "OemVista.inf")) {
+            push(ctx.assets.open("machine/guest/gpu/hwnet/$name"), "$netDir\\$name")
+        }
+        val d = '$'
+        val script = """
+${d}ErrorActionPreference = 'SilentlyContinue'
+${d}ncsi = 'HKLM:\SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters\Internet'
+if (-not (Test-Path ${d}ncsi)) { New-Item -Path ${d}ncsi -Force | Out-Null }
+Set-ItemProperty -Path ${d}ncsi -Name 'EnableActiveProbing' -Type DWord -Value 1
+${d}ncsiPol = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\NetworkConnectivityStatusIndicator'
+if (Test-Path ${d}ncsiPol) { Remove-ItemProperty -Path ${d}ncsiPol -Name 'NoActiveProbe' -ErrorAction SilentlyContinue }
+${d}cost = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList\DefaultMediaCost'
+if (-not (Test-Path ${d}cost)) { New-Item -Path ${d}cost -Force | Out-Null }
+foreach (${d}k in @('Default','Ethernet','WiFi')) { Set-ItemProperty -Path ${d}cost -Name ${d}k -Type DWord -Value 1 }
+sc.exe config NlaSvc start= auto | Out-Null
+sc.exe config netprofm start= auto | Out-Null
+sc.exe start netprofm | Out-Null
+sc.exe start NlaSvc | Out-Null
+
+# Remove legacy dummy SwitchTeam, KM-TEST Loopback Adapter, and any stale tap0901 driver/device
+Remove-NetSwitchTeam -Name 'HwBr' -Confirm:${d}false -ErrorAction SilentlyContinue | Out-Null
+& 'C:\HyperWin\gpu\hwdev.exe' remove '*MSLOOP' | Out-Null
+& 'C:\HyperWin\gpu\hwdev.exe' remove 'tap0901' | Out-Null
+pnputil /enum-drivers | Out-String | Select-String -Pattern 'Published Name:\s+(oem\d+\.inf)\s+Original Name:\s+oemvista\.inf' -AllMatches |
+  ForEach-Object { ${d}_.Matches } | ForEach-Object {
+    pnputil /delete-driver ${d}_.Groups[1].Value /uninstall /force | Out-Null
+  }
+
+# Stage & catalog-sign OemVista.inf + tap0901.sys cleanly matching install-driver.ps1
+${d}w = "${d}env:SystemRoot\Temp\hwnet"
+Remove-Item -Recurse -Force ${d}w -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Path ${d}w -Force | Out-Null
+Copy-Item 'C:\HyperWin\gpu\hwnet\OemVista.inf' "${d}w\OemVista.inf" -Force
+Copy-Item 'C:\HyperWin\gpu\hwnet\tap0901.sys' "${d}w\tap0901.sys" -Force
+New-FileCatalog -Path "${d}w\OemVista.inf","${d}w\tap0901.sys" -CatalogFilePath "${d}w\tap0901.cat" -CatalogVersion 2.0 | Out-Null
+${d}cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2('C:\HyperWin\gpu\hyperwin-pkg.pfx', 'hyperwin')
+${d}sig = Set-AuthenticodeSignature -FilePath "${d}w\tap0901.cat" -Certificate ${d}cert -HashAlgorithm SHA256
+if (${d}sig.Status -ne 'Valid') { Write-Output "CAT_SIG_ERR=${d}(${d}sig.Status)" }
+& 'C:\HyperWin\gpu\hwdev.exe' install "${d}w\OemVista.inf" 'tap0901' 2>&1 | Out-Null
+Remove-Item -Recurse -Force ${d}w -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 2
+
+${d}tapDev = Get-PnpDevice | Where-Object { ${d}_.HardwareID -contains 'tap0901' -and ${d}_.Status -eq 'OK' } | Select-Object -First 1
+if (${d}tapDev) {
+  ${d}classKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}'
+  ${d}tapKey = Get-ChildItem ${d}classKey | Where-Object { (Get-ItemProperty ${d}_.PSPath).ComponentId -eq 'tap0901' } | Select-Object -First 1
+  if (${d}tapKey) {
+    ${d}guid = (Get-ItemProperty ${d}tapKey.PSPath).NetCfgInstanceId
+    ${d}ad = Get-NetAdapter -IncludeHidden | Where-Object { ${d}_.InterfaceGuid -eq ${d}guid } | Select-Object -First 1
+    if (${d}ad) {
+      Disable-NetAdapterBinding -Name ${d}ad.Name -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue
+      Set-NetConnectionProfile -InterfaceIndex ${d}ad.ifIndex -NetworkCategory Private -ErrorAction SilentlyContinue
+    }
+  }
+}
+
+# Unthrottle Delivery Optimization & BITS and restrict DO to HTTP-only CDN
+${d}doPol = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization'
+if (-not (Test-Path ${d}doPol)) { New-Item -Path ${d}doPol -Force | Out-Null }
+Set-ItemProperty -Path ${d}doPol -Name 'DODownloadMode' -Type DWord -Value 0
+Set-ItemProperty -Path ${d}doPol -Name 'DOMaxForegroundDownloadBandwidth' -Type DWord -Value 0
+Set-ItemProperty -Path ${d}doPol -Name 'DOMaxBackgroundDownloadBandwidth' -Type DWord -Value 0
+Set-ItemProperty -Path ${d}doPol -Name 'DOPercentageMaxForegroundBandwidth' -Type DWord -Value 100
+Set-ItemProperty -Path ${d}doPol -Name 'DOPercentageMaxBackgroundBandwidth' -Type DWord -Value 100
+Set-ItemProperty -Path ${d}doPol -Name 'DOMinBatteryPercentageAllowedToUpload' -Type DWord -Value 100
+${d}bitsPol = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\BITS'
+if (-not (Test-Path ${d}bitsPol)) { New-Item -Path ${d}bitsPol -Force | Out-Null }
+Set-ItemProperty -Path ${d}bitsPol -Name 'EnableBITSMaxBandwidth' -Type DWord -Value 0
+Restart-Service -Name DoSvc -Force -ErrorAction SilentlyContinue
+if (${d}tapDev) {
+  Set-Content -Path 'C:\HyperWin\net_tune_v6.ok' -Value 'v6' -Encoding Ascii
+  Write-Output 'TAP_READY'
+} else {
+  ${d}errDev = Get-PnpDevice | Where-Object { ${d}_.HardwareID -contains 'tap0901' } | Select-Object -First 1
+  if (${d}errDev) {
+    ${d}pc = (Get-PnpDeviceProperty -InstanceId ${d}errDev.InstanceId DEVPKEY_Device_ProblemCode -ErrorAction SilentlyContinue).Data
+    ${d}ps = (Get-PnpDeviceProperty -InstanceId ${d}errDev.InstanceId DEVPKEY_Device_ProblemStatus -ErrorAction SilentlyContinue).Data
+    Write-Output "TAP_ERR=status:${d}(${d}errDev.Status) prob:${d}pc ps:${d}ps"
+  } else {
+    Write-Output 'TAP_ERR=no_device'
+  }
+}
+""".trimIndent()
+        val encoded = android.util.Base64.encodeToString(script.toByteArray(Charsets.UTF_16LE), android.util.Base64.NO_WRAP)
+        val (rc, out) = run("powershell -NoProfile -EncodedCommand $encoded", 90)
+        if (rc != 0 || out.contains("TAP_ERR=")) Log.w(TAG, "network tuning ($rc): $out")
+        else Log.i(TAG, "network tap0901 + DO tuning applied")
+        if (out.contains("TAP_READY")) {
+            val renameScript = "${d}g=(Get-ChildItem 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}' -EA SilentlyContinue|%{Get-ItemProperty ${d}_.PSPath}|?{${d}_.ComponentId -eq 'tap0901'}|select -First 1).NetCfgInstanceId;if(${d}g){${d}a=Get-NetAdapter|?{${d}_.InterfaceGuid -eq ${d}g};if(${d}a -and ${d}a.Name -ne 'HyperWin'){Rename-NetAdapter -Name ${d}a.Name -NewName 'HyperWin' -EA SilentlyContinue}}"
+            val renameEnc = android.util.Base64.encodeToString(renameScript.toByteArray(Charsets.UTF_16LE), android.util.Base64.NO_WRAP)
+            exec("cmd /c ping -n 2 127.0.0.1 >nul & net stop HyperWinAgent /y >nul 2>&1 & powershell -NoProfile -EncodedCommand $renameEnc & net start HyperWinAgent >nul 2>&1")
+        }
     }
 
     private val gameModeServices = listOf(
@@ -436,6 +657,8 @@ object GuestAgent {
         run("$root\\gpu\\hwmanager.exe gpu-install-pending", 900)
         if (!ctx.getSharedPreferences("hyperwin", Context.MODE_PRIVATE).getBoolean(PREF_UPDATES, true)) {
             Log.i(TAG, "driver update: turned off in settings; Windows keeps the files it has")
+            tuneStorage()
+            tuneNetwork(ctx)
             return
         }
         val stampSame = run("cmd /c (echo $stamp)> $root\\gpu\\wanted.txt & findstr /x /c:\"$stamp\" $root\\gpu\\stamp.txt >nul").first == 0
@@ -497,6 +720,52 @@ object GuestAgent {
         if (run("cmd /c if exist $root\\gpu\\reboot.needed (exit 0) else (exit 1)").first == 0) {
             guestRebootNeeded = true
             onGuestRebootNeeded?.invoke()
+        }
+        if (changed.isNotEmpty() || !stampSame || wrongDisplay || staleInstall) {
+            run("cmd /c pnputil /disable-device \"ROOT\\DISPLAY\\0000\" >nul 2>&1")
+        }
+        tuneStorage()
+        tuneNetwork(ctx)
+        tuneDisplayEffects()
+    }
+
+    /**
+     * Enables Windows 11 DWM Mica/Acrylic transparency and full composition visual effects even on
+     * virtualized GPU adapters where dwmcore otherwise downgrades backdrops to solid fills.
+     */
+    private fun tuneDisplayEffects() {
+        if (run("cmd /c if exist C:\\HyperWin\\display_tune_v1.ok (exit 0) else (exit 1)", 10).first == 0) return
+        val d = '$'
+        val script = """
+${d}ErrorActionPreference = 'SilentlyContinue'
+${d}reboot = ${d}false
+${d}dwmKey = 'HKLM:\SOFTWARE\Microsoft\Windows\Dwm'
+if (-not (Test-Path ${d}dwmKey)) { New-Item -Path ${d}dwmKey -Force | Out-Null }
+${d}curMode = (Get-ItemProperty -Path ${d}dwmKey -Name 'ForceEffectMode').ForceEffectMode
+if (${d}curMode -ne 2) {
+  Set-ItemProperty -Path ${d}dwmKey -Name 'ForceEffectMode' -Type DWord -Value 2
+  ${d}reboot = ${d}true
+}
+Get-ChildItem Registry::HKEY_USERS | Where-Object { ${d}_.PSChildName -match '^S-1-5-21-\d+-\d+-\d+-\d+${d}' } | ForEach-Object {
+  ${d}sid = ${d}_.PSChildName
+  ${d}pers = "Registry::HKEY_USERS\${d}sid\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+  if (-not (Test-Path ${d}pers)) { New-Item -Path ${d}pers -Force | Out-Null }
+  Set-ItemProperty -Path ${d}pers -Name 'EnableTransparency' -Type DWord -Value 1
+  ${d}udwm = "Registry::HKEY_USERS\${d}sid\Software\Microsoft\Windows\DWM"
+  if (-not (Test-Path ${d}udwm)) { New-Item -Path ${d}udwm -Force | Out-Null }
+  Set-ItemProperty -Path ${d}udwm -Name 'Composition' -Type DWord -Value 1
+}
+Set-Content -Path 'C:\HyperWin\display_tune_v1.ok' -Value 'v1' -Encoding Ascii
+if (${d}reboot) { Write-Output 'REBOOT_NEEDED' }
+""".trimIndent()
+        val encoded = android.util.Base64.encodeToString(script.toByteArray(Charsets.UTF_16LE), android.util.Base64.NO_WRAP)
+        val (rc, out) = run("powershell -NoProfile -EncodedCommand $encoded", 30)
+        if (rc == 0 && out.contains("REBOOT_NEEDED")) {
+            Log.i(TAG, "DWM ForceEffectMode=2 applied; restart Windows for full visual effects")
+            guestRebootNeeded = true
+            onGuestRebootNeeded?.invoke()
+        } else if (rc != 0) {
+            Log.w(TAG, "display effects tuning exited $rc: $out")
         }
     }
     @Volatile private var fileResultLatch: java.util.concurrent.CountDownLatch? = null

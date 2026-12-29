@@ -168,6 +168,8 @@ struct hwgpu_ctl {
      * those have ended. The desktop process waits for done == sent before it draws the desktop. */
     uint32_t game_frame_sent;
     uint32_t game_frame_done;
+    /* phone: cumulative host DXVK/Vulkan busy microseconds on this channel, for Task Manager GPU load. */
+    uint64_t gpu_busy_us;
 };
 #define HWGPU_SCANOUT_VSYNC 1u
 /* phone: the screen shows Windows' desktop as DWM draws it on the GPU (the HyperWin screen). A
@@ -215,6 +217,7 @@ static inline int hwgpu_claim(void *window, uint32_t *generation)
         c->scanout_active = c->cursor_visible = 0;
         c->cursor_x = c->cursor_y = 0;
         c->cursor_mon_w = c->cursor_mon_h = c->cursor_seq = c->cursor_reserved = 0;
+        c->gpu_busy_us = 0;
         c->slot = i;
         __atomic_store_n(&c->host_state, HWGPU_HOST_IDLE, __ATOMIC_RELAXED);
         *generation = __atomic_add_fetch(&c->generation, 1, __ATOMIC_RELAXED);

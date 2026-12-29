@@ -18,6 +18,7 @@
 #include <wtsapi32.h>
 #include <objbase.h>
 #include <shellapi.h>
+#include <setupapi.h>
 
 #include "hw_abi.h"
 
@@ -26,6 +27,27 @@
 #define IOCTL_SOCKET_BIND CTL_CODE(FILE_DEVICE_SOCKET, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_SOCKET_LISTEN CTL_CODE(FILE_DEVICE_SOCKET, 0x805, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define AF_VSOCK_ 40
+
+#define TAP_WIN_IOCTL_SET_MEDIA_STATUS CTL_CODE(FILE_DEVICE_UNKNOWN, 6, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define TAP_WIN_IOCTL_CONFIG_TUN       CTL_CODE(FILE_DEVICE_UNKNOWN, 10, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+#define HW_IOCTL_BATTERY_QUERY_TAG    0x294040u
+#define HW_IOCTL_BATTERY_QUERY_STATUS 0x29404Cu
+
+typedef struct {
+    ULONG BatteryTag;
+    ULONG Timeout;
+    ULONG PowerState;
+    ULONG LowCapacity;
+    ULONG HighCapacity;
+} HW_BATTERY_WAIT_STATUS;
+
+typedef struct {
+    ULONG PowerState;
+    ULONG Capacity;
+    LONG  Voltage;
+    LONG  Rate;
+} HW_BATTERY_STATUS;
 
 typedef struct { USHORT family, reserved; ULONG port, cid; } SockaddrVm;
 typedef struct { ULONGLONG socket; ULONG type, pad; } VsockParams;
@@ -45,6 +67,11 @@ static WCHAR home[MAX_PATH];          /* directory of this program */
 static CRITICAL_SECTION write_lock, log_lock;
 static volatile HANDLE conn;          /* current app connection, or NULL */
 static TunSession tun;
+static HANDLE tap_handle = INVALID_HANDLE_VALUE;
+static HANDLE tap_wr_event;
+static WCHAR tap_name[128] = L"HyperWin";
+static WCHAR tap_guid[64];
+static HANDLE battery_event;
 static HANDLE push_file = INVALID_HANDLE_VALUE;
 static SERVICE_STATUS_HANDLE svc_handle;
 static volatile LONG session_locked = 1;
@@ -175,6 +202,101 @@ static DWORD run_wait(WCHAR *cmdline)
     return code;
 }
 
+static BOOL find_tap_adapter(WCHAR *guid_out, DWORD guid_chars, WCHAR *name_out, DWORD name_chars)
+{
+    static const WCHAR class_path[] = L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}";
+    HKEY root = NULL;
+    DWORD idx = 0;
+    WCHAR sub[64];
+    DWORD sub_len;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, class_path, 0, KEY_READ, &root) != ERROR_SUCCESS) return FALSE;
+    for (idx = 0;; idx++) {
+        HKEY k = NULL;
+        WCHAR comp[64] = L"", guid[64] = L"";
+        DWORD sz, type;
+        sub_len = 64;
+        if (RegEnumKeyExW(root, idx, sub, &sub_len, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) break;
+        if (RegOpenKeyExW(root, sub, 0, KEY_READ, &k) != ERROR_SUCCESS) continue;
+        sz = sizeof comp;
+        if (RegQueryValueExW(k, L"ComponentId", NULL, &type, (BYTE *)comp, &sz) == ERROR_SUCCESS &&
+            type == REG_SZ && !_wcsicmp(comp, L"tap0901")) {
+            sz = sizeof guid;
+            if (RegQueryValueExW(k, L"NetCfgInstanceId", NULL, &type, (BYTE *)guid, &sz) == ERROR_SUCCESS &&
+                type == REG_SZ && guid[0]) {
+                wcsncpy(guid_out, guid, guid_chars - 1);
+                guid_out[guid_chars - 1] = 0;
+                wcsncpy(name_out, L"HyperWin", name_chars - 1);
+                name_out[name_chars - 1] = 0;
+                WCHAR conn_path[256];
+                HKEY ck = NULL;
+                swprintf(conn_path, 256, L"SYSTEM\\CurrentControlSet\\Control\\Network\\{4d36e972-e325-11ce-bfc1-08002be10318}\\%ls\\Connection", guid);
+                if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, conn_path, 0, KEY_READ, &ck) == ERROR_SUCCESS) {
+                    WCHAR nm[128] = L"";
+                    DWORD nsz = sizeof nm, nt = 0;
+                    if (RegQueryValueExW(ck, L"Name", NULL, &nt, (BYTE *)nm, &nsz) == ERROR_SUCCESS && nt == REG_SZ && nm[0]) {
+                        wcsncpy(name_out, nm, name_chars - 1);
+                        name_out[name_chars - 1] = 0;
+                    }
+                    RegCloseKey(ck);
+                }
+                RegCloseKey(k);
+                RegCloseKey(root);
+                return TRUE;
+            }
+        }
+        RegCloseKey(k);
+    }
+    RegCloseKey(root);
+    return FALSE;
+}
+
+static void refresh_tap_name(void)
+{
+    WCHAR conn_path[256], nm[128] = L"";
+    HKEY ck = NULL;
+    DWORD nsz = sizeof nm, nt = 0;
+    if (!tap_guid[0]) return;
+    swprintf(conn_path, 256, L"SYSTEM\\CurrentControlSet\\Control\\Network\\{4d36e972-e325-11ce-bfc1-08002be10318}\\%ls\\Connection", tap_guid);
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, conn_path, 0, KEY_READ, &ck) == ERROR_SUCCESS) {
+        if (RegQueryValueExW(ck, L"Name", NULL, &nt, (BYTE *)nm, &nsz) == ERROR_SUCCESS && nt == REG_SZ && nm[0]) {
+            wcsncpy(tap_name, nm, 127);
+            tap_name[127] = 0;
+        }
+        RegCloseKey(ck);
+    }
+}
+
+static DWORD parse_ipv4_nbo(const char *s)
+{
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    if (sscanf(s, "%u.%u.%u.%u", &a, &b, &c, &d) != 4) return 0;
+    return (a & 0xffu) | ((b & 0xffu) << 8) | ((c & 0xffu) << 16) | ((d & 0xffu) << 24);
+}
+
+static DWORD WINAPI tap_reader(void *arg)
+{
+    static BYTE pkt[65536];
+    OVERLAPPED ov = {0};
+    (void)arg;
+    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    for (;;) {
+        DWORD got = 0;
+        ResetEvent(ov.hEvent);
+        BOOL ok = ReadFile(tap_handle, pkt, sizeof pkt, &got, &ov);
+        if (!ok) {
+            if (GetLastError() == ERROR_IO_PENDING) {
+                if (!GetOverlappedResult(tap_handle, &ov, &got, TRUE)) { Sleep(50); continue; }
+            } else {
+                logf("tap read failed %lu", GetLastError());
+                Sleep(100);
+                continue;
+            }
+        }
+        if (got >= 20 && (pkt[0] & 0xf0) == 0x40 && conn)
+            send_frame(HW_AGENT_PACKET, pkt, got, NULL, 0);
+    }
+}
+
 static DWORD WINAPI tun_reader(void *arg)
 {
     HANDLE ev = TunReadEvent(tun);
@@ -200,6 +322,18 @@ static void start_network(void)
     WCHAR path[MAX_PATH];
     HMODULE dll;
     TunAdapter adapter;
+    if (find_tap_adapter(tap_guid, 64, tap_name, 128)) {
+        swprintf(path, MAX_PATH, L"\\\\.\\Global\\%ls.tap", tap_guid);
+        tap_handle = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_SYSTEM | FILE_FLAG_OVERLAPPED, NULL);
+        if (tap_handle != INVALID_HANDLE_VALUE) {
+            tap_wr_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+            CloseHandle(CreateThread(NULL, 0, tap_reader, NULL, 0, NULL));
+            logf("network up (tap0901: %ls)", tap_name);
+            return;
+        }
+        logf("tap0901 open failed %lu; falling back to wintun", GetLastError());
+    }
     swprintf(path, MAX_PATH, L"%ls\\wintun.dll", home);
     dll = LoadLibraryW(path);
     if (!dll) { logf("wintun.dll not loaded: %lu", GetLastError()); return; }
@@ -217,7 +351,7 @@ static void start_network(void)
     tun = TunStartSession(adapter, 0x400000);
     if (!tun) { logf("wintun session failed: %lu", GetLastError()); return; }
     CloseHandle(CreateThread(NULL, 0, tun_reader, NULL, 0, NULL));
-    logf("network up");
+    logf("network up (wintun)");
 }
 
 /* The app decides the addresses: its NAT subnet, or the phone's own LAN address in LAN mode. */
@@ -229,6 +363,7 @@ static DWORD WINAPI network_config_thread(void *arg)
 {
     char applied[160] = "", cfg[160], ip[40], mask[40], gw[40], dns[40];
     WCHAR cmd[512];
+    const WCHAR *ifname = L"HyperWin";
     int mtu;
     (void)arg;
     for (;;) {
@@ -238,11 +373,20 @@ static DWORD WINAPI network_config_thread(void *arg)
     LeaveCriticalSection(&write_lock);
     mtu = 1500;
     if (!strcmp(cfg, applied) || sscanf(cfg, "%39s %39s %39s %39s %d", ip, mask, gw, dns, &mtu) != 5) continue;
-    swprintf(cmd, 512, L"netsh interface ipv4 set address name=\"HyperWin\" static %hs %hs %hs", ip, mask, gw);
+    if (tap_handle != INVALID_HANDLE_VALUE) {
+        DWORD ip_n = parse_ipv4_nbo(ip), mask_n = parse_ipv4_nbo(mask);
+        DWORD tun_cfg[3] = {ip_n, ip_n & mask_n, mask_n};
+        ULONG media = 1;
+        sock_ioctl(tap_handle, TAP_WIN_IOCTL_CONFIG_TUN, tun_cfg, sizeof tun_cfg);
+        sock_ioctl(tap_handle, TAP_WIN_IOCTL_SET_MEDIA_STATUS, &media, sizeof media);
+        refresh_tap_name();
+        ifname = tap_name;
+    }
+    swprintf(cmd, 512, L"netsh interface ipv4 set address name=\"%ls\" static %hs %hs %hs", ifname, ip, mask, gw);
     logf("netsh address %s -> %lu", ip, run_wait(cmd));
-    swprintf(cmd, 512, L"netsh interface ipv4 set dnsservers name=\"HyperWin\" static %hs primary validate=no", dns);
+    swprintf(cmd, 512, L"netsh interface ipv4 set dnsservers name=\"%ls\" static %hs primary validate=no", ifname, dns);
     logf("netsh dns %s -> %lu", dns, run_wait(cmd));
-    swprintf(cmd, 512, L"netsh interface ipv4 set subinterface \"HyperWin\" mtu=%d store=active", mtu);
+    swprintf(cmd, 512, L"netsh interface ipv4 set subinterface \"%ls\" mtu=%d store=active", ifname, mtu);
     logf("netsh mtu %d -> %lu", mtu, run_wait(cmd));
     strcpy(applied, cfg);
     }
@@ -422,6 +566,10 @@ static DWORD WINAPI touch_reader(void *arg)
         while (have < sizeof rec) {
             if (!ReadFile(in, rec + have, sizeof rec - have, &got, NULL) || !got) ExitProcess(0);   /* service went away */
             have += got;
+        }
+        if (rec[0] == 0xff) {
+            SendNotifyMessageW(HWND_BROADCAST, WM_POWERBROADCAST, PBT_APMPOWERSTATUSCHANGE, 0);
+            continue;
         }
         c->n = rec[0] > HW_AGENT_TOUCH_MAX ? HW_AGENT_TOUCH_MAX : rec[0];
         for (i = 0; i < c->n; i++) {
@@ -741,18 +889,83 @@ done:
     return 0;
 }
 
+static DWORD WINAPI battery_refresh_thread(void *arg)
+{
+    static const GUID bat_guid = {0x72631e54, 0x78a4, 0x11d0, {0xbc, 0xf7, 0x00, 0xaa, 0x00, 0xb7, 0xb3, 0x2a}};
+    typedef LONG (WINAPI *PFN_CallNtPowerInfo)(int, void *, ULONG, void *, ULONG);
+    HMODULE powr = LoadLibraryW(L"powrprof.dll");
+    PFN_CallNtPowerInfo call_pwr = powr ? (PFN_CallNtPowerInfo)GetProcAddress(powr, "CallNtPowerInformation") : NULL;
+    (void)arg;
+    for (;;) {
+        WaitForSingleObject(battery_event, INFINITE);
+        HDEVINFO hdev = SetupDiGetClassDevsW(&bat_guid, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+        if (hdev != INVALID_HANDLE_VALUE) {
+            SP_DEVICE_INTERFACE_DATA did = {sizeof did};
+            if (SetupDiEnumDeviceInterfaces(hdev, NULL, &bat_guid, 0, &did)) {
+                DWORD req = 0;
+                SetupDiGetDeviceInterfaceDetailW(hdev, &did, NULL, 0, &req, NULL);
+                if (req > sizeof(DWORD)) {
+                    PSP_DEVICE_INTERFACE_DETAIL_DATA_W det = (PSP_DEVICE_INTERFACE_DETAIL_DATA_W)HeapAlloc(GetProcessHeap(), 0, req);
+                    if (det) {
+                        det->cbSize = sizeof *det;
+                        if (SetupDiGetDeviceInterfaceDetailW(hdev, &did, det, req, NULL, NULL)) {
+                            HANDLE h = CreateFileW(det->DevicePath, GENERIC_READ | GENERIC_WRITE,
+                                                   FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+                            if (h != INVALID_HANDLE_VALUE) {
+                                ULONG wait = 0, tag = 0, ret = 0;
+                                if (DeviceIoControl(h, HW_IOCTL_BATTERY_QUERY_TAG, &wait, 4, &tag, 4, &ret, NULL) && tag) {
+                                    HW_BATTERY_WAIT_STATUS bws = {tag, 0, 0, 0, 0};
+                                    HW_BATTERY_STATUS bs = {0};
+                                    DeviceIoControl(h, HW_IOCTL_BATTERY_QUERY_STATUS, &bws, sizeof bws, &bs, sizeof bs, &ret, NULL);
+                                }
+                                CloseHandle(h);
+                            }
+                        }
+                        HeapFree(GetProcessHeap(), 0, det);
+                    }
+                }
+            }
+            SetupDiDestroyDeviceInfoList(hdev);
+        }
+        if (call_pwr) {
+            BYTE sys_bat[32] = {0};
+            call_pwr(5 /* SystemBatteryState */, NULL, 0, sys_bat, sizeof sys_bat);
+        }
+        SYSTEM_POWER_STATUS sps;
+        GetSystemPowerStatus(&sps);
+        DWORD recips = BSM_APPLICATIONS;
+        BroadcastSystemMessageW(BSF_POSTMESSAGE | BSF_IGNORECURRENTTASK, &recips, WM_POWERBROADCAST, PBT_APMPOWERSTATUSCHANGE, 0);
+        BYTE rec[TOUCH_RECORD] = {0xff};
+        DWORD wrote;
+        EnterCriticalSection(&touch_lock);
+        if (touch_pipe) WriteFile(touch_pipe, rec, sizeof rec, &wrote, NULL);
+        LeaveCriticalSection(&touch_lock);
+    }
+}
+
 static void on_frame(BYTE type, BYTE *p, DWORD len)
 {
     if (type == HW_AGENT_PACKET) {
-        /* A full ring means Windows is behind; wait rather than drop, the app's TCP side counts on it. */
-        BYTE *out = NULL;
-        int tries;
-        for (tries = 0; tun && len && tries < 2000; tries++) {
-            out = TunAllocSend(tun, len);
-            if (out || GetLastError() != ERROR_BUFFER_OVERFLOW) break;
-            Sleep(1);
+        if (tap_handle != INVALID_HANDLE_VALUE && len) {
+            OVERLAPPED ov = {0};
+            DWORD put = 0;
+            ov.hEvent = tap_wr_event;
+            ResetEvent(tap_wr_event);
+            if (!WriteFile(tap_handle, p, len, &put, &ov) && GetLastError() == ERROR_IO_PENDING)
+                GetOverlappedResult(tap_handle, &ov, &put, TRUE);
+        } else {
+            /* A full ring means Windows is behind; wait rather than drop, the app's TCP side counts on it. */
+            BYTE *out = NULL;
+            int tries;
+            for (tries = 0; tun && len && tries < 2000; tries++) {
+                out = TunAllocSend(tun, len);
+                if (out || GetLastError() != ERROR_BUFFER_OVERFLOW) break;
+                Sleep(1);
+            }
+            if (out) { memcpy(out, p, len); TunSend(tun, out); }
         }
-        if (out) { memcpy(out, p, len); TunSend(tun, out); }
+    } else if (type == HW_AGENT_BATTERY) {
+        if (battery_event) SetEvent(battery_event);
     } else if (type == HW_AGENT_TOUCH) {
         forward_touch(p, len);
     } else if (type == HW_AGENT_CPU_MHZ && len == 4) {
@@ -817,7 +1030,7 @@ static void serve(void)
             BYTE hello[2] = {HW_AGENT_VERSION, 0};
             s = open_socket(listener, &c);
             if (s < 0) { logf("accept failed %08lx", (unsigned long)s); break; }
-            hello[1] = tun != NULL;
+            hello[1] = (tap_handle != INVALID_HANDLE_VALUE) || (tun != NULL);
             conn = c;
             send_frame(HW_AGENT_HELLO, hello, sizeof hello, NULL, 0);
             { BYTE locked = (BYTE)InterlockedCompareExchange(&session_locked, 0, 0); send_frame(HW_AGENT_SESSION_LOCK, &locked, 1, NULL, 0); }
@@ -856,7 +1069,9 @@ static void run(void)
     logf("agent %d starting", HW_AGENT_VERSION);
     start_network();
     net_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    battery_event = CreateEventW(NULL, FALSE, FALSE, NULL);
     CloseHandle(CreateThread(NULL, 0, network_config_thread, NULL, 0, NULL));
+    CloseHandle(CreateThread(NULL, 0, battery_refresh_thread, NULL, 0, NULL));
     CloseHandle(CreateThread(NULL, 0, port_watcher, NULL, 0, NULL));
     CloseHandle(CreateThread(NULL, 0, touch_watcher, NULL, 0, NULL));
     serve();

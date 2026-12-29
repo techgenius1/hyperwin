@@ -502,6 +502,7 @@ VioGpuAdapter::VioGpuAdapter(_In_ DEVICE_OBJECT *pPhysicalDeviceObject)
     LARGE_INTEGER gateDue;
     gateDue.QuadPart = -10000LL * VIOGPU_GATE_EXPIRY_PERIOD_MS;
     KeSetTimerEx(&m_GateExpiryTimer, gateDue, VIOGPU_GATE_EXPIRY_PERIOD_MS, &m_GateExpiryDpc);
+    UtilNodeInit();
 }
 
 VioGpuAdapter::~VioGpuAdapter(void)
@@ -510,6 +511,7 @@ VioGpuAdapter::~VioGpuAdapter(void)
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
 
     CloseResolutionEvent();
+    UtilNodeShutdown();
     // Stop the gate-expiry scan before the list is torn down; flush so a
     // DPC already in flight has finished touching the adapter.
     KeCancelTimer(&m_GateExpiryTimer);
@@ -1089,7 +1091,7 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                 pDriverCaps->SchedulingCaps.MultiEngineAware = 1;
                 pDriverCaps->SchedulingCaps.PreemptionAware = 1;
 
-                pDriverCaps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
+                pDriverCaps->GpuEngineTopology.NbAsymetricProcessingNodes = 2;
 
                 pDriverCaps->SupportSmoothRotation = FALSE;
                 // The cap means "implements DxgkDdiStopDeviceAndReleasePost-
@@ -1263,15 +1265,10 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                     (DXGK_PHYSICALADAPTERCAPS *)pQueryAdapterInfo->pOutputData;
                 RtlZeroMemory(pCaps, pQueryAdapterInfo->OutputDataSize);
 
-                // Single physical adapter, single execution node; node 0 is
-                // also the paging node (matches GpuEngineTopology above).
-                // DxgkPhysicalAdapterHandle is dxgkrnl's OWN handle for this
-                // adapter -- MSDN: "Handle, which is passed to the kernel
-                // mode driver as DXGKRNL_INTERFACE::DeviceHandle in
-                // DxgkDdiStartDevice".  Anything else (a driver pointer, or
-                // NULL) crashes dxgkrnl where it dereferences the handle
-                // during node-name setup and VidMm adapter initialization.
-                pCaps->NumExecutionNodes = 1;
+                // Single physical adapter, two execution nodes: node 0 handles
+                // 3D/present/paging (matches GpuEngineTopology), and node 1 carries
+                // lightweight Task Manager GPU utilization fence packets.
+                pCaps->NumExecutionNodes = 2;
                 pCaps->PagingNodeIndex = 0;
                 pCaps->DxgkPhysicalAdapterHandle = m_DxgkInterface.DeviceHandle;
                 pCaps->Flags.GpuMmuSupported = 1;
@@ -4071,3 +4068,280 @@ VioGpuResource *VioGpuAdapter::ResourceFromHandle(D3DKMT_HANDLE handle)
     getHandleData.Flags.DeviceSpecific = 0;
     return VioGpuResource::FromHandle(m_DxgkInterface.DxgkCbGetHandleData(&getHandleData));
 }
+
+#pragma code_seg(push)
+#pragma code_seg()
+namespace
+{
+struct UTIL_SYNC_CTX
+{
+    VioGpuAdapter *pAdapter;
+    UINT FenceId;
+    UINT EngineOrdinal;
+    UINT PreemptFenceId;
+    BOOLEAN IsPreempt;
+    BOOLEAN IsReset;
+};
+} // namespace
+
+BOOLEAN VioGpuAdapter::UtilSyncRoutine(PVOID ctx_void)
+{
+    UTIL_SYNC_CTX *ctx = (UTIL_SYNC_CTX *)ctx_void;
+    VioGpuAdapter *a = ctx->pAdapter;
+    DXGKRNL_INTERFACE *dxgk = a->GetDxgkInterface();
+    if (ctx->IsReset)
+    {
+        a->m_UtilCompletedFence = a->m_UtilSubmittedFence;
+        ctx->FenceId = (UINT)a->m_UtilCompletedFence;
+        return TRUE;
+    }
+    if (ctx->IsPreempt)
+    {
+        if ((LONG)((UINT)a->m_UtilSubmittedFence - (UINT)a->m_UtilCompletedFence) > 0)
+        {
+            a->m_UtilCompletedFence = a->m_UtilSubmittedFence;
+        }
+        DXGKARGCB_NOTIFY_INTERRUPT_DATA intr = {};
+        intr.InterruptType = DXGK_INTERRUPT_DMA_PREEMPTED;
+        intr.DmaPreempted.PreemptionFenceId = ctx->PreemptFenceId;
+        intr.DmaPreempted.LastCompletedFenceId = (UINT)a->m_UtilCompletedFence;
+        intr.DmaPreempted.NodeOrdinal = 1;
+        intr.DmaPreempted.EngineOrdinal = ctx->EngineOrdinal;
+        dxgk->DxgkCbNotifyInterrupt(dxgk->DeviceHandle, &intr);
+        dxgk->DxgkCbQueueDpc(dxgk->DeviceHandle);
+        return TRUE;
+    }
+    if ((LONG)(ctx->FenceId - (UINT)a->m_UtilCompletedFence) > 0)
+    {
+        a->m_UtilCompletedFence = (LONG)ctx->FenceId;
+        DXGKARGCB_NOTIFY_INTERRUPT_DATA intr = {};
+        intr.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
+        intr.DmaCompleted.SubmissionFenceId = ctx->FenceId;
+        intr.DmaCompleted.NodeOrdinal = 1;
+        intr.DmaCompleted.EngineOrdinal = ctx->EngineOrdinal;
+        dxgk->DxgkCbNotifyInterrupt(dxgk->DeviceHandle, &intr);
+        dxgk->DxgkCbQueueDpc(dxgk->DeviceHandle);
+    }
+    return TRUE;
+}
+
+void VioGpuAdapter::UtilNodeInit(void)
+{
+    KeInitializeSpinLock(&m_UtilLock);
+    m_UtilExTimer = ExAllocateTimer(UtilExTimerCallback, this, EX_TIMER_HIGH_RESOLUTION);
+    RtlZeroMemory(m_UtilQueue, sizeof(m_UtilQueue));
+    m_UtilHead = 0;
+    m_UtilCount = 0;
+    m_UtilBusyUntil100ns = 0;
+    m_UtilSubmittedFence = 0;
+    m_UtilCompletedFence = 0;
+    m_UtilTearingDown = 0;
+}
+
+void VioGpuAdapter::UtilNodeShutdown(void)
+{
+    InterlockedExchange(&m_UtilTearingDown, 1);
+    PEX_TIMER t = (PEX_TIMER)InterlockedExchangePointer((PVOID volatile *)&m_UtilExTimer, NULL);
+    if (t != NULL)
+    {
+        ExDeleteTimer(t, TRUE, TRUE, NULL);
+    }
+}
+
+void VioGpuAdapter::ArmUtilTimer(ULONGLONG due100ns)
+{
+    PEX_TIMER t = m_UtilExTimer;
+    if (!t || InterlockedCompareExchange(&m_UtilTearingDown, 0, 0))
+    {
+        return;
+    }
+    ULONGLONG now2 = KeQueryInterruptTime();
+    ULONGLONG rem = (due100ns > now2) ? (due100ns - now2) : 1000ULL;
+    if (rem < 1000ULL) rem = 1000ULL;
+    EXT_SET_PARAMETERS params;
+    ExInitializeSetTimerParameters(&params);
+    params.NoWakeTolerance = 0;
+    ExSetTimer(t, -(LONGLONG)rem, 0, &params);
+}
+
+void VioGpuAdapter::ReportUtilFenceCompleted(UINT fenceId, UINT engineOrdinal)
+{
+    if (!m_DxgkInterface.DxgkCbSynchronizeExecution || !m_DxgkInterface.DeviceHandle)
+    {
+        return;
+    }
+    UTIL_SYNC_CTX ctx = {};
+    ctx.pAdapter = this;
+    ctx.FenceId = fenceId;
+    ctx.EngineOrdinal = engineOrdinal;
+    BOOLEAN bRet = FALSE;
+    m_DxgkInterface.DxgkCbSynchronizeExecution(m_DxgkInterface.DeviceHandle, UtilSyncRoutine, &ctx, 0, &bRet);
+}
+
+void VioGpuAdapter::SubmitUtilFence(UINT fenceId, UINT engineOrdinal, UINT busyUs)
+{
+    InterlockedExchange(&m_UtilSubmittedFence, (LONG)fenceId);
+    if (!m_UtilExTimer || InterlockedCompareExchange(&m_UtilTearingDown, 0, 0))
+    {
+        ReportUtilFenceCompleted(fenceId, engineOrdinal);
+        return;
+    }
+    if (busyUs > 50000u)
+    {
+        busyUs = 50000u;
+    }
+    const ULONGLONG now = KeQueryInterruptTime();
+    UINT overflowFence = 0;
+    UINT overflowEngine = 0;
+    BOOLEAN hasOverflow = FALSE;
+    BOOLEAN armTimer = FALSE;
+    ULONGLONG armDue100ns = 0;
+
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&m_UtilLock, &oldIrql);
+    if (busyUs == 0 && m_UtilCount == 0)
+    {
+        KeReleaseSpinLock(&m_UtilLock, oldIrql);
+        ReportUtilFenceCompleted(fenceId, engineOrdinal);
+        return;
+    }
+    ULONGLONG start = (m_UtilBusyUntil100ns > now) ? m_UtilBusyUntil100ns : now;
+    ULONGLONG due = start + (ULONGLONG)busyUs * 10ULL;
+    if (due > now + 500000ULL)
+    {
+        due = now + 500000ULL;
+    }
+    m_UtilBusyUntil100ns = due;
+
+    if (m_UtilCount >= VIOGPU_UTIL_RING)
+    {
+        overflowFence = m_UtilQueue[m_UtilHead].FenceId;
+        overflowEngine = m_UtilQueue[m_UtilHead].EngineOrdinal;
+        m_UtilHead = (m_UtilHead + 1) % VIOGPU_UTIL_RING;
+        m_UtilCount--;
+        hasOverflow = TRUE;
+    }
+    UINT tail = (m_UtilHead + m_UtilCount) % VIOGPU_UTIL_RING;
+    m_UtilQueue[tail].FenceId = fenceId;
+    m_UtilQueue[tail].EngineOrdinal = engineOrdinal;
+    m_UtilQueue[tail].Due100ns = due;
+    m_UtilCount++;
+
+    if (m_UtilCount == 1 || hasOverflow)
+    {
+        armTimer = TRUE;
+        armDue100ns = m_UtilQueue[m_UtilHead].Due100ns;
+    }
+    KeReleaseSpinLock(&m_UtilLock, oldIrql);
+
+    if (hasOverflow)
+    {
+        ReportUtilFenceCompleted(overflowFence, overflowEngine);
+    }
+    if (armTimer)
+    {
+        ArmUtilTimer(armDue100ns);
+    }
+}
+
+void VioGpuAdapter::UtilTimerRoutine(void)
+{
+    if (InterlockedCompareExchange(&m_UtilTearingDown, 0, 0))
+    {
+        return;
+    }
+    const ULONGLONG now = KeQueryInterruptTime();
+    UINT doneFence = 0;
+    UINT doneEngine = 0;
+    BOOLEAN hasDone = FALSE;
+    BOOLEAN rearm = FALSE;
+    ULONGLONG nextDue = 0;
+
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&m_UtilLock, &oldIrql);
+    while (m_UtilCount > 0 && m_UtilQueue[m_UtilHead].Due100ns <= now + 500ULL)
+    {
+        doneFence = m_UtilQueue[m_UtilHead].FenceId;
+        doneEngine = m_UtilQueue[m_UtilHead].EngineOrdinal;
+        m_UtilHead = (m_UtilHead + 1) % VIOGPU_UTIL_RING;
+        m_UtilCount--;
+        hasDone = TRUE;
+    }
+    if (m_UtilCount > 0)
+    {
+        rearm = TRUE;
+        nextDue = m_UtilQueue[m_UtilHead].Due100ns;
+    }
+    KeReleaseSpinLock(&m_UtilLock, oldIrql);
+
+    if (hasDone)
+    {
+        ReportUtilFenceCompleted(doneFence, doneEngine);
+    }
+    if (rearm)
+    {
+        ArmUtilTimer(nextDue);
+    }
+}
+
+VOID NTAPI VioGpuAdapter::UtilExTimerCallback(_In_ PEX_TIMER Timer, _In_opt_ PVOID Context)
+{
+    UNREFERENCED_PARAMETER(Timer);
+    VioGpuAdapter *a = (VioGpuAdapter *)Context;
+    if (a != NULL)
+    {
+        a->UtilTimerRoutine();
+    }
+}
+
+void VioGpuAdapter::PreemptUtilNode(UINT preemptFenceId, UINT engineOrdinal)
+{
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&m_UtilLock, &oldIrql);
+    m_UtilHead = 0;
+    m_UtilCount = 0;
+    m_UtilBusyUntil100ns = 0;
+    KeReleaseSpinLock(&m_UtilLock, oldIrql);
+    if (m_UtilExTimer != NULL)
+    {
+        ExCancelTimer(m_UtilExTimer, NULL);
+    }
+
+    if (!m_DxgkInterface.DxgkCbSynchronizeExecution || !m_DxgkInterface.DeviceHandle)
+    {
+        return;
+    }
+    UTIL_SYNC_CTX ctx = {};
+    ctx.pAdapter = this;
+    ctx.PreemptFenceId = preemptFenceId;
+    ctx.EngineOrdinal = engineOrdinal;
+    ctx.IsPreempt = TRUE;
+    BOOLEAN bRet = FALSE;
+    m_DxgkInterface.DxgkCbSynchronizeExecution(m_DxgkInterface.DeviceHandle, UtilSyncRoutine, &ctx, 0, &bRet);
+}
+
+UINT VioGpuAdapter::ResetUtilNode(void)
+{
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&m_UtilLock, &oldIrql);
+    m_UtilHead = 0;
+    m_UtilCount = 0;
+    m_UtilBusyUntil100ns = 0;
+    KeReleaseSpinLock(&m_UtilLock, oldIrql);
+    if (m_UtilExTimer != NULL)
+    {
+        ExCancelTimer(m_UtilExTimer, NULL);
+    }
+
+    if (!m_DxgkInterface.DxgkCbSynchronizeExecution || !m_DxgkInterface.DeviceHandle)
+    {
+        return (UINT)InterlockedCompareExchange(&m_UtilSubmittedFence, 0, 0);
+    }
+    UTIL_SYNC_CTX ctx = {};
+    ctx.pAdapter = this;
+    ctx.IsReset = TRUE;
+    BOOLEAN bRet = FALSE;
+    m_DxgkInterface.DxgkCbSynchronizeExecution(m_DxgkInterface.DeviceHandle, UtilSyncRoutine, &ctx, 0, &bRet);
+    return ctx.FenceId;
+}
+#pragma code_seg(pop)

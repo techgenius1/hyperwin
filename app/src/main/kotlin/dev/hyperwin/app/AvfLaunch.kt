@@ -340,9 +340,20 @@ object AvfLaunch {
     }
 
     private fun copyAsset(ctx: Context, name: String, dest: File) {
+        val stampFile = File(dest.parentFile, "${dest.name}.stamp")
+        val stamp = runCatching {
+            val pkg = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
+            "${pkg.longVersionCode}:${pkg.lastUpdateTime}:$name"
+        }.getOrNull()
+        if (stamp != null && dest.isFile && dest.length() > 0L &&
+            runCatching { stampFile.readText() == stamp }.getOrDefault(false)
+        ) {
+            return
+        }
         ctx.assets.open(name).use { input ->
             dest.outputStream().use { input.copyTo(it) }
         }
+        if (stamp != null) runCatching { stampFile.writeText(stamp) }
     }
 
     /**
@@ -402,7 +413,7 @@ object AvfLaunch {
             val diagnosticCpuCount = Runtime.getRuntime().availableProcessors().coerceIn(1, 64)
             while (window.isOpen && sharedWindow === window) {
                 val ok = window.withBuffer { raw ->
-                    val b = raw.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+                    val b = raw.order(ByteOrder.LITTLE_ENDIAN)
                     val now = System.nanoTime() / 1000
                     runCatching {
                         b.putLong(0xB00008, now); b.putLong(0xB00010, now)   // HW_CPPC_REGS +0, +8
@@ -423,7 +434,7 @@ object AvfLaunch {
                     true
                 }
                 if (ok == null) break
-                Thread.sleep(20)                    // Windows samples them every few tens of ms
+                Thread.sleep(50)                    // Windows samples them every few tens of ms
             }
         }, "hw-cppc").apply { isDaemon = true }.start()
     }
@@ -617,7 +628,7 @@ object AvfLaunch {
                     done.set("error: the firmware stopped while starting")
                     break
                 }
-                val event = events.poll(250, TimeUnit.MILLISECONDS) ?: continue
+                val event = events.poll(50, TimeUnit.MILLISECONDS) ?: continue
                 Log.i(TAG, event)
                 if (event.startsWith("error") || event.startsWith("stopped")) done.set(event)
             }

@@ -50,7 +50,7 @@
 #define HW_VSOCK_PORT_AGENT 5651
 /* Touch screen and Precision Touchpad contacts for hwhid.sys (guest/drivers/hwhid/hwhid.c). */
 #define HW_VSOCK_PORT_HID 5652
-#define HW_AGENT_VERSION 8
+#define HW_AGENT_VERSION 9
 #define HW_AGENT_PACKET 1       /* both ways: one IPv4 packet */
 #define HW_AGENT_EXEC 2         /* app -> guest: u32 id, u8 mode, UTF-8 command line */
 #define HW_AGENT_EXEC_OUT 3     /* guest -> app: u32 id, output bytes */
@@ -77,6 +77,7 @@
 #define HW_AGENT_KEYBOARD 15
 /* guest -> app: u8 1 when the Windows console session is locked, 0 after unlock. */
 #define HW_AGENT_SESSION_LOCK 16
+#define HW_AGENT_BATTERY 17     /* app -> guest: battery/AC state in HW_BATTERY changed; force Windows refresh */
 #define HW_AGENT_EXEC_SYSTEM 0  /* run as SYSTEM, output captured */
 #define HW_AGENT_EXEC_DESKTOP 1 /* start on the signed-in user's desktop */
 #define HW_AGENT_EXEC_HIDDEN 2  /* the same, with no console window (helpers such as "hwagent.exe keyboard") */

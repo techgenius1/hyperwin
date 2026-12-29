@@ -80,6 +80,6 @@ object DisplayWatchdog {
             "pnputil /restart-device ROOT\\DISPLAY\\0000 & " +
             // Only this start runs on the software screen; the next one tries the GPU again.
             "ping -n 21 127.0.0.1 >nul & reg add $KEY /v IddRender /t REG_DWORD /d 1 /f & reg add $NO_IDD_MONITOR /d 1 /f")
-        main.post { Toast.makeText(ctx, "The display didn't load. Switched to the software display.", Toast.LENGTH_LONG).show() }
+        main.post { Toast.makeText(ctx, ctx.getString(R.string.toast_display_fallback), Toast.LENGTH_LONG).show() }
     }
 }

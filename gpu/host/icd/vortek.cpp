@@ -77,6 +77,22 @@ struct Engine {
 std::mutex g_lock;
 std::unordered_map<VkInstance, Engine> g_engine;
 std::unordered_map<VkDevice, ShaderInspector*> g_inspector;
+std::unordered_map<VkDevice, bool> g_has_clip_distance;
+std::unordered_map<VkPhysicalDevice, bool> g_is_pvr;
+struct CmdBlendState {
+    VkDevice dev = VK_NULL_HANDLE;
+    bool set = false;
+    float c[4] = {};
+};
+std::unordered_map<VkDevice, bool> g_dev_is_pvr;
+std::unordered_map<VkCommandBuffer, CmdBlendState> g_cmd_blend;
+
+bool is_pvr_device(VkDevice dev) {
+    if (!dev) return false;
+    std::lock_guard<std::mutex> l(g_lock);
+    auto it = g_dev_is_pvr.find(dev);
+    return it != g_dev_is_pvr.end() && it->second;
+}
 
 Engine engine_of(VkPhysicalDevice pd) {
     std::lock_guard<std::mutex> l(g_lock);
@@ -92,6 +108,92 @@ VkDriverId driver_of(VkPhysicalDevice pd) {
     props.pNext = &driver;
     NEXT_I(wrap::instance_of(pd), vkGetPhysicalDeviceProperties2)(pd, &props);
     return driver.driverID;
+}
+
+bool pvr_compat_enabled() {
+    static int enabled = -1;
+    if (enabled < 0) {
+        char v[PROP_VALUE_MAX] = "";
+        __system_property_get("debug.hwgpu.pvr_compat", v);
+        enabled = (v[0] == '0') ? 0 : 1;
+    }
+    return enabled != 0;
+}
+
+bool is_powervr(VkPhysicalDevice pd) {
+    if (!pd || !pvr_compat_enabled()) return false;
+    {
+        std::lock_guard<std::mutex> l(g_lock);
+        auto it = g_is_pvr.find(pd);
+        if (it != g_is_pvr.end()) return it->second;
+    }
+    VkPhysicalDeviceProperties props{};
+    NEXT_I(wrap::instance_of(pd), vkGetPhysicalDeviceProperties)(pd, &props);
+    bool pvr = (props.vendorID == 0x1010) || (driver_of(pd) == VK_DRIVER_ID_IMAGINATION_PROPRIETARY);
+    std::lock_guard<std::mutex> l(g_lock);
+    g_is_pvr[pd] = pvr;
+    return pvr;
+}
+
+void scrub_pvr_features(void* pNext) {
+    for (auto* s = static_cast<VkBaseOutStructure*>(pNext); s; s = s->pNext) {
+        switch (s->sType) {
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT:
+            reinterpret_cast<VkPhysicalDeviceExtendedDynamicStateFeaturesEXT*>(s)->extendedDynamicState = VK_FALSE;
+            break;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT: {
+            auto* f = reinterpret_cast<VkPhysicalDeviceExtendedDynamicState2FeaturesEXT*>(s);
+            f->extendedDynamicState2 = VK_FALSE;
+            f->extendedDynamicState2LogicOp = VK_FALSE;
+            f->extendedDynamicState2PatchControlPoints = VK_FALSE;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT: {
+            auto* f = reinterpret_cast<VkPhysicalDeviceExtendedDynamicState3FeaturesEXT*>(s);
+            constexpr size_t off = offsetof(VkPhysicalDeviceExtendedDynamicState3FeaturesEXT, extendedDynamicState3TessellationDomainOrigin);
+            memset(reinterpret_cast<char*>(f) + off, 0, sizeof(*f) - off);
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT: {
+            auto* f = reinterpret_cast<VkPhysicalDeviceCustomBorderColorFeaturesEXT*>(s);
+            f->customBorderColors = VK_FALSE;
+            f->customBorderColorWithoutFormat = VK_FALSE;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BORDER_COLOR_SWIZZLE_FEATURES_EXT: {
+            auto* f = reinterpret_cast<VkPhysicalDeviceBorderColorSwizzleFeaturesEXT*>(s);
+            f->borderColorSwizzle = VK_FALSE;
+            f->borderColorSwizzleFromImage = VK_FALSE;
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT:
+            reinterpret_cast<VkPhysicalDeviceColorWriteEnableFeaturesEXT*>(s)->colorWriteEnable = VK_FALSE;
+            break;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT:
+            reinterpret_cast<VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT*>(s)->graphicsPipelineLibrary = VK_FALSE;
+            break;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR: {
+            auto* f = reinterpret_cast<VkPhysicalDeviceFragmentShadingRateFeaturesKHR*>(s);
+            f->pipelineFragmentShadingRate = VK_FALSE;
+            f->primitiveFragmentShadingRate = VK_FALSE;
+            f->attachmentFragmentShadingRate = VK_FALSE;
+            break;
+        }
+#ifdef VK_KHR_dynamic_rendering_local_read
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR:
+            reinterpret_cast<VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR*>(s)->dynamicRenderingLocalRead = VK_FALSE;
+            break;
+#endif
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES:
+            reinterpret_cast<VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures*>(s)->shaderDemoteToHelperInvocation = VK_FALSE;
+            break;
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES:
+            reinterpret_cast<VkPhysicalDeviceVulkan13Features*>(s)->shaderDemoteToHelperInvocation = VK_FALSE;
+            break;
+        default:
+            break;
+        }
+    }
 }
 
 bool contains_ci(const char* hay, const char* needle) {
@@ -125,6 +227,19 @@ std::set<std::string> hidden_extensions(VkPhysicalDevice pd) {
         hide.insert({"VK_EXT_extended_dynamic_state", "VK_EXT_extended_dynamic_state2",
                      "VK_EXT_extended_dynamic_state3", "VK_EXT_color_write_enable", "VK_KHR_push_descriptor"});
     }
+    if (is_powervr(pd)) {
+        hide.insert({"VK_EXT_custom_border_color", "VK_EXT_border_color_swizzle",
+                     "VK_KHR_load_store_op_none", "VK_EXT_load_store_op_none",
+                     "VK_KHR_shader_float_controls", "VK_KHR_shader_float_controls2",
+                     "VK_EXT_shader_demote_to_helper_invocation"});
+        if (e.id != kEngineZink) {
+            hide.insert({"VK_EXT_extended_dynamic_state", "VK_EXT_extended_dynamic_state2",
+                         "VK_EXT_extended_dynamic_state3", "VK_EXT_color_write_enable",
+                         "VK_KHR_dynamic_rendering_local_read", "VK_KHR_push_descriptor",
+                         "VK_KHR_fragment_shading_rate", "VK_EXT_fragment_shading_rate",
+                         "VK_EXT_transform_feedback"});
+        }
+    }
     return hide;
 }
 
@@ -154,14 +269,17 @@ VKAPI_ATTR void VKAPI_CALL get_features(VkPhysicalDevice pd, VkPhysicalDeviceFea
 
 VKAPI_ATTR void VKAPI_CALL get_features2(VkPhysicalDevice pd, VkPhysicalDeviceFeatures2* f) {
     NEXT_I(wrap::instance_of(pd), vkGetPhysicalDeviceFeatures2)(pd, f);
+    if (is_powervr(pd)) scrub_pvr_features(f->pNext);
     if (!stretches(pd)) return;
     fake_features(&f->features);
     // DXVK 2 and later refuse a device without robustBufferAccess2, which Mali lacks while it has
     // the rest of VK_EXT_robustness2. Without it, out-of-range reads still stay inside the buffer
     // (robustBufferAccess) but need not return zero. GameNative's Mali wrapper reports it the same way.
-    if (auto* r2 = static_cast<VkPhysicalDeviceRobustness2FeaturesEXT*>(const_cast<void*>(
-            find_struct(f->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT))))
-        r2->robustBufferAccess2 = r2->robustImageAccess2 = VK_TRUE;
+    if (!is_powervr(pd)) {
+        if (auto* r2 = static_cast<VkPhysicalDeviceRobustness2FeaturesEXT*>(const_cast<void*>(
+                find_struct(f->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT))))
+            r2->robustBufferAccess2 = r2->robustImageAccess2 = VK_TRUE;
+    }
     // Direct3D 12 needs instance step rate 0, which Mali lacks; pipelines get the largest divisor
     // instead (zero_divisor), so every instance reads the first element as long as there are fewer.
     if (auto* dv = static_cast<VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR*>(const_cast<void*>(
@@ -282,6 +400,12 @@ ShaderInspector* inspector_of(VkDevice dev) {
     std::lock_guard<std::mutex> l(g_lock);
     auto it = g_inspector.find(dev);
     return it == g_inspector.end() ? nullptr : it->second;
+}
+
+bool has_clip_distance(VkDevice dev) {
+    std::lock_guard<std::mutex> l(g_lock);
+    auto it = g_has_clip_distance.find(dev);
+    return it != g_has_clip_distance.end() && it->second;
 }
 
 // Our VkShaderModule handles are ShaderModule*: vertex and fragment code waiting for a pipeline,
@@ -633,7 +757,7 @@ VkResult fix_stages(VkDevice dev, ShaderInspector* si, const VkPipelineShaderSta
         }
         if (!t.module) {
             std::vector<uint32_t> words(code, code + size / 4);
-            if (s.stage != VK_SHADER_STAGE_FRAGMENT_BIT && drop_clip_distance(words)) size = words.size() * 4;
+            if (!has_clip_distance(dev) && s.stage != VK_SHADER_STAGE_FRAGMENT_BIT && drop_clip_distance(words)) size = words.size() * 4;
             // adb shell setprop debug.hwgpu.nonewpasses 1: skips the two passes added on 2026-11-22, to tell
             // whether a picture fault comes from them.
             static int no_new = -1;
@@ -720,6 +844,144 @@ VKAPI_ATTR void VKAPI_CALL copy_buffer_to_image2(VkCommandBuffer cmd, const VkCo
                                         regions.data());
 }
 
+// PowerVR D-Series TBDR guards: preserve attachment contents on DONT_CARE and preserve blendConstants across binds/passes.
+VKAPI_ATTR VkResult VKAPI_CALL pvr_create_render_pass(VkDevice dev, const VkRenderPassCreateInfo* info,
+                                                      const VkAllocationCallbacks* alloc, VkRenderPass* out) {
+    auto real = NEXT_D(dev, vkCreateRenderPass);
+    if (!is_pvr_device(dev) || !info || !info->attachmentCount || !info->pAttachments)
+        return real(dev, info, alloc, out);
+    bool patched = false;
+    std::vector<VkAttachmentDescription> atts(info->pAttachments, info->pAttachments + info->attachmentCount);
+    for (auto& a : atts) {
+        if (a.loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE && a.initialLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
+            a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            patched = true;
+        }
+    }
+    if (!patched) return real(dev, info, alloc, out);
+    VkRenderPassCreateInfo copy = *info;
+    copy.pAttachments = atts.data();
+    return real(dev, &copy, alloc, out);
+}
+
+VkResult pvr_create_render_pass2_with(PFN_vkCreateRenderPass2 real, VkDevice dev, const VkRenderPassCreateInfo2* info,
+                                     const VkAllocationCallbacks* alloc, VkRenderPass* out) {
+    if (!is_pvr_device(dev) || !info || !info->attachmentCount || !info->pAttachments)
+        return real(dev, info, alloc, out);
+    bool patched = false;
+    std::vector<VkAttachmentDescription2> atts(info->pAttachments, info->pAttachments + info->attachmentCount);
+    for (auto& a : atts) {
+        if (a.loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE && a.initialLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
+            a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            patched = true;
+        }
+    }
+    if (!patched) return real(dev, info, alloc, out);
+    VkRenderPassCreateInfo2 copy = *info;
+    copy.pAttachments = atts.data();
+    return real(dev, &copy, alloc, out);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL pvr_create_render_pass2(VkDevice dev, const VkRenderPassCreateInfo2* info,
+                                                       const VkAllocationCallbacks* alloc, VkRenderPass* out) {
+    return pvr_create_render_pass2_with(NEXT_D(dev, vkCreateRenderPass2), dev, info, alloc, out);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL pvr_create_render_pass2_khr(VkDevice dev, const VkRenderPassCreateInfo2* info,
+                                                           const VkAllocationCallbacks* alloc, VkRenderPass* out) {
+    return pvr_create_render_pass2_with(NEXT_D(dev, vkCreateRenderPass2KHR), dev, info, alloc, out);
+}
+
+void clear_cmd_blend(VkCommandBuffer cmd) {
+    std::lock_guard<std::mutex> l(g_lock);
+    g_cmd_blend.erase(cmd);
+}
+
+void replay_cmd_blend(VkDevice dev, VkCommandBuffer cmd) {
+    if (!is_pvr_device(dev)) return;
+    CmdBlendState st{};
+    {
+        std::lock_guard<std::mutex> l(g_lock);
+        auto it = g_cmd_blend.find(cmd);
+        if (it == g_cmd_blend.end() || !it->second.set) return;
+        st = it->second;
+    }
+    if (auto set_fn = NEXT_D(dev, vkCmdSetBlendConstants)) set_fn(cmd, st.c);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL pvr_begin_command_buffer(VkCommandBuffer cmd, const VkCommandBufferBeginInfo* info) {
+    clear_cmd_blend(cmd);
+    return NEXT_D(wrap::device_of(cmd), vkBeginCommandBuffer)(cmd, info);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL pvr_reset_command_buffer(VkCommandBuffer cmd, VkCommandBufferResetFlags flags) {
+    clear_cmd_blend(cmd);
+    return NEXT_D(wrap::device_of(cmd), vkResetCommandBuffer)(cmd, flags);
+}
+
+VKAPI_ATTR void VKAPI_CALL pvr_cmd_set_blend_constants(VkCommandBuffer cmd, const float blendConstants[4]) {
+    VkDevice dev = wrap::device_of(cmd);
+    if (is_pvr_device(dev) && blendConstants) {
+        std::lock_guard<std::mutex> l(g_lock);
+        CmdBlendState& st = g_cmd_blend[cmd];
+        st.dev = dev;
+        st.set = true;
+        memcpy(st.c, blendConstants, sizeof(st.c));
+    }
+    NEXT_D(dev, vkCmdSetBlendConstants)(cmd, blendConstants);
+}
+
+VKAPI_ATTR void VKAPI_CALL pvr_cmd_bind_pipeline(VkCommandBuffer cmd, VkPipelineBindPoint bindPoint, VkPipeline pipeline) {
+    VkDevice dev = wrap::device_of(cmd);
+    NEXT_D(dev, vkCmdBindPipeline)(cmd, bindPoint, pipeline);
+    if (bindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) replay_cmd_blend(dev, cmd);
+}
+
+VKAPI_ATTR void VKAPI_CALL pvr_cmd_begin_render_pass(VkCommandBuffer cmd, const VkRenderPassBeginInfo* info, VkSubpassContents contents) {
+    VkDevice dev = wrap::device_of(cmd);
+    NEXT_D(dev, vkCmdBeginRenderPass)(cmd, info, contents);
+    replay_cmd_blend(dev, cmd);
+}
+
+VKAPI_ATTR void VKAPI_CALL pvr_cmd_begin_render_pass2(VkCommandBuffer cmd, const VkRenderPassBeginInfo* rp, const VkSubpassBeginInfo* sub) {
+    VkDevice dev = wrap::device_of(cmd);
+    NEXT_D(dev, vkCmdBeginRenderPass2)(cmd, rp, sub);
+    replay_cmd_blend(dev, cmd);
+}
+
+VKAPI_ATTR void VKAPI_CALL pvr_cmd_begin_render_pass2_khr(VkCommandBuffer cmd, const VkRenderPassBeginInfo* rp, const VkSubpassBeginInfo* sub) {
+    VkDevice dev = wrap::device_of(cmd);
+    NEXT_D(dev, vkCmdBeginRenderPass2KHR)(cmd, rp, sub);
+    replay_cmd_blend(dev, cmd);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL pvr_queue_submit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* submits, VkFence fence) {
+    VkDevice dev = wrap::device_of(queue);
+    VkResult r = NEXT_D(dev, vkQueueSubmit)(queue, submitCount, submits, fence);
+    if (r == VK_SUCCESS && submitCount > 0 && fence != VK_NULL_HANDLE && is_pvr_device(dev)) {
+        if (auto wait_idle = NEXT_D(dev, vkQueueWaitIdle)) wait_idle(queue);
+    }
+    return r;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL pvr_queue_submit2(VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* submits, VkFence fence) {
+    VkDevice dev = wrap::device_of(queue);
+    VkResult r = NEXT_D(dev, vkQueueSubmit2)(queue, submitCount, submits, fence);
+    if (r == VK_SUCCESS && submitCount > 0 && fence != VK_NULL_HANDLE && is_pvr_device(dev)) {
+        if (auto wait_idle = NEXT_D(dev, vkQueueWaitIdle)) wait_idle(queue);
+    }
+    return r;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL pvr_queue_submit2_khr(VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* submits, VkFence fence) {
+    VkDevice dev = wrap::device_of(queue);
+    VkResult r = NEXT_D(dev, vkQueueSubmit2KHR)(queue, submitCount, submits, fence);
+    if (r == VK_SUCCESS && submitCount > 0 && fence != VK_NULL_HANDLE && is_pvr_device(dev)) {
+        if (auto wait_idle = NEXT_D(dev, vkQueueWaitIdle)) wait_idle(queue);
+    }
+    return r;
+}
+
 __attribute__((constructor)) void load_bcn_layer() { wrap::default_bcn_layer(reinterpret_cast<void*>(&load_bcn_layer)); }
 
 }  // namespace
@@ -746,12 +1008,17 @@ void patch_device_create(VkPhysicalDevice pd, VkDeviceCreateInfo* info) {
     names.assign(info->ppEnabledExtensionNames, info->ppEnabledExtensionNames + info->enabledExtensionCount);
     for (auto& n : names)
         if (!strcmp(n, kDivisorExt) && !driver_has(pd, kDivisorExt)) n = kDivisorKhr;
+    const auto hide = hidden_extensions(pd);
+    names.erase(std::remove_if(names.begin(), names.end(),
+                               [&](const char* n) { return hide.count(n) != 0; }),
+                names.end());
     // The renamed one may now be there twice.
     for (size_t i = 0; i < names.size(); i++)
         for (size_t j = i + 1; j < names.size();)
             if (!strcmp(names[i], names[j])) names.erase(names.begin() + j); else j++;
     info->enabledExtensionCount = uint32_t(names.size());
     info->ppEnabledExtensionNames = names.data();
+    if (is_powervr(pd)) scrub_pvr_features(const_cast<void*>(info->pNext));
     VkPhysicalDeviceFeatures have{};
     NEXT_I(instance_of(pd), vkGetPhysicalDeviceFeatures)(pd, &have);
     static thread_local VkPhysicalDeviceFeatures enabled;
@@ -788,6 +1055,11 @@ void patch_device_create(VkPhysicalDevice pd, VkDeviceCreateInfo* info) {
 }
 
 void on_device(VkPhysicalDevice pd, VkDevice dev, const VkDeviceCreateInfo*) {
+    const bool pvr = is_powervr(pd);
+    {
+        std::lock_guard<std::mutex> l(g_lock);
+        g_dev_is_pvr[dev] = pvr;
+    }
     if (!stretches(pd)) return;  // no inspector: shaders and pipelines go straight through
     Engine e = engine_of(pd);
     VkContext ctx{driver_of(pd), e.id, e.version};
@@ -796,10 +1068,16 @@ void on_device(VkPhysicalDevice pd, VkDevice dev, const VkDeviceCreateInfo*) {
     ShaderInspector* si = ShaderInspector_create(&ctx, pd, &have);
     std::lock_guard<std::mutex> l(g_lock);
     g_inspector[dev] = si;
+    g_has_clip_distance[dev] = (have.shaderClipDistance == VK_TRUE);
 }
 
 void on_device_destroy(VkDevice dev) {
     std::lock_guard<std::mutex> l(g_lock);
+    g_dev_is_pvr.erase(dev);
+    for (auto it = g_cmd_blend.begin(); it != g_cmd_blend.end();) {
+        it = (it->second.dev == dev) ? g_cmd_blend.erase(it) : ++it;
+    }
+    g_has_clip_distance.erase(dev);
     auto it = g_inspector.find(dev);
     if (it == g_inspector.end()) return;
     free(it->second);
@@ -827,6 +1105,19 @@ const Hook* hooks() {
         HOOK("vkCreateComputePipelines", create_compute_pipelines),
         HOOK("vkCmdCopyBufferToImage2", copy_buffer_to_image2),
         HOOK("vkCmdCopyBufferToImage2KHR", copy_buffer_to_image2),
+        HOOK("vkCreateRenderPass", pvr_create_render_pass),
+        HOOK("vkCreateRenderPass2", pvr_create_render_pass2),
+        HOOK("vkCreateRenderPass2KHR", pvr_create_render_pass2_khr),
+        HOOK("vkBeginCommandBuffer", pvr_begin_command_buffer),
+        HOOK("vkResetCommandBuffer", pvr_reset_command_buffer),
+        HOOK("vkCmdSetBlendConstants", pvr_cmd_set_blend_constants),
+        HOOK("vkCmdBindPipeline", pvr_cmd_bind_pipeline),
+        HOOK("vkCmdBeginRenderPass", pvr_cmd_begin_render_pass),
+        HOOK("vkCmdBeginRenderPass2", pvr_cmd_begin_render_pass2),
+        HOOK("vkCmdBeginRenderPass2KHR", pvr_cmd_begin_render_pass2_khr),
+        HOOK("vkQueueSubmit", pvr_queue_submit),
+        HOOK("vkQueueSubmit2", pvr_queue_submit2),
+        HOOK("vkQueueSubmit2KHR", pvr_queue_submit2_khr),
         {nullptr, nullptr},
     };
     return table;

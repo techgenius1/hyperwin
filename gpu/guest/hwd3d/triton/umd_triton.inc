@@ -154,11 +154,75 @@ static void hwt_destroy_paging_queue_cb(const D3DDDI_DEVICECALLBACKS *cb, HANDLE
 }
 
 static void hwt_context_init(Dev *d) { hwt_context_init_cb(d->kcb, d->rt.handle, d->rt_adapter); }
-static bool hwt_create_context(Dev *d) { return hwt_create_context_cb(d->kcb, d->rt.handle, &d->kctx); }
+static bool hwt_create_context(Dev *d)
+{
+    if (!hwt_create_context_cb(d->kcb, d->rt.handle, &d->kctx)) return false;
+    if (d->kcb && d->kcb->pfnCreateContextVirtualCb) {
+        D3DDDICB_CREATECONTEXTVIRTUAL vctx = {};
+        vctx.NodeOrdinal = 1;
+        vctx.EngineAffinity = 1;
+        HRESULT uhr = d->kcb->pfnCreateContextVirtualCb(d->rt.handle, &vctx);
+        ulog("hwd3d_umd: util context node 1 0x%08lx, handle %p\n", (unsigned long)uhr, vctx.hContext);
+        if (SUCCEEDED(uhr) && vctx.hContext) {
+            d->util_ctx = vctx.hContext;
+        }
+    }
+    return true;
+}
 static bool hwt_resident(Dev *d, D3DKMT_HANDLE h) { return hwt_resident_cb(d->kcb, d->rt.handle, &d->pq, &d->pq_fence_va, h); }
+
+static void hwt_report_gpu_util(Dev *d, bool /*force*/)
+{
+    if (!d || !d->util_ctx || !d->kcb || !d->kcb->pfnSubmitCommandCb || !g_chan) return;
+    ULONGLONG now = GetTickCount64();
+    uint64_t cur = __atomic_load_n(&hwgpu_chan_ctl(g_chan)->gpu_busy_us, __ATOMIC_RELAXED);
+    if (!d->last_util_tick) {
+        d->last_util_tick = now;
+        d->last_busy_us = cur;
+        return;
+    }
+    ULONGLONG elapsed_ms = now - d->last_util_tick;
+    if (elapsed_ms < 50) return;
+    d->last_util_tick = now;
+    if (cur <= d->last_busy_us) {
+        d->last_busy_us = cur;
+        return;
+    }
+    uint64_t delta = cur - d->last_busy_us;
+    d->last_busy_us = cur;
+    if (delta < 150) return; /* < 0.3% idle noise */
+    uint64_t wall_us = elapsed_ms * 1000ULL;
+    if (delta > wall_us) delta = wall_us;
+    if (delta > 50000ULL) delta = 50000ULL;
+    const UINT busy_us = (UINT)delta;
+    D3DDDICB_SUBMITCOMMAND sc = {};
+    sc.Commands = ((D3DGPU_VIRTUAL_ADDRESS)HW_UTIL_DMA_MAGIC << 32) | (D3DGPU_VIRTUAL_ADDRESS)busy_us;
+    sc.CommandLength = 64;
+    sc.BroadcastContextCount = 1;
+    sc.BroadcastContext[0] = d->util_ctx;
+    struct hw_util_dma_priv priv = {HW_UTIL_DMA_MAGIC, busy_us};
+    sc.pPrivateDriverData = &priv;
+    sc.PrivateDriverDataSize = sizeof(priv);
+    HRESULT hr = d->kcb->pfnSubmitCommandCb(d->rt.handle, &sc);
+    if (FAILED(hr)) {
+        static LONG logged;
+        if (InterlockedIncrement(&logged) <= 3)
+            ulog("hwd3d_umd: util SubmitCommand failed 0x%08lx\n", (unsigned long)hr);
+        if (d->kcb->pfnDestroyContextCb) {
+            D3DDDICB_DESTROYCONTEXT dc = {d->util_ctx};
+            d->kcb->pfnDestroyContextCb(d->rt.handle, &dc);
+        }
+        d->util_ctx = NULL;
+    }
+}
 
 static void hwt_destroy_device(Dev *d)
 {
+    if (d->util_ctx && d->kcb && d->kcb->pfnDestroyContextCb) {
+        D3DDDICB_DESTROYCONTEXT dc = {d->util_ctx};
+        d->kcb->pfnDestroyContextCb(d->rt.handle, &dc);
+        d->util_ctx = NULL;
+    }
     hwt_destroy_paging_queue_cb(d->kcb, d->rt.handle, &d->pq);
     d->pq_fence_va = NULL;
 }

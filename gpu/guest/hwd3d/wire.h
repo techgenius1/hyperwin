@@ -647,7 +647,7 @@ static void call_abort(struct wbuf *b)
 static void call_async_ex(struct wbuf *b, int is_draw, int force_flush)
 {
     if ((g_caps & HWD3D_CAP_D11_BATCH) &&
-        (b->op == HWD3D_OP_CALL || b->op == HWD3D_OP_SET_CB1 || b->op == HWD3D_OP_RELEASE) &&
+        (b->op == HWD3D_OP_CALL || b->op == HWD3D_OP_SET_CB1 || b->op == HWD3D_OP_CLEAR_VIEW || b->op == HWD3D_OP_RELEASE) &&
         b->n >= (uint32_t)sizeof(struct hwd3d_call)) {
         uint32_t body = b->n - (uint32_t)sizeof(struct hwd3d_call);
         uint32_t padded = (body + 3u) & ~3u;

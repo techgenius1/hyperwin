@@ -513,10 +513,11 @@ void open_cache(VkPhysicalDevice pd, VkDevice dev, bool feedback) {
     if (!g_bottom || !dir) return;
     VkPhysicalDeviceProperties props{};
     NEXT_I(instance_of(pd), vkGetPhysicalDeviceProperties)(pd, &props);
-    char name[96];
+    const bool is_pvr = (props.vendorID == 0x1010);
+    char name[112];
     char* o = name;
     for (uint32_t i = 0; i < VK_UUID_SIZE; i++) o += snprintf(o, 3, "%02x", props.pipelineCacheUUID[i]);
-    snprintf(o, name + sizeof name - o, "-%08x.bin", props.driverVersion);
+    snprintf(o, name + sizeof name - o, "-%08x%s.bin", props.driverVersion, is_pvr ? "-pvr3" : "");
     if (!make_directories(dir)) {
         LOG("shader cache: cannot create %s", dir);
         return;
@@ -623,16 +624,21 @@ VKAPI_ATTR VkResult VKAPI_CALL create_device(VkPhysicalDevice pd, const VkDevice
     VkInstance inst = instance_of(pd);
     VkDeviceCreateInfo chained = *info;
     patch_device_create(pd, &chained);
-    // Creation feedback, to count shader cache hits: turned on when the driver has it.
+    // Creation feedback, to count shader cache hits: turned on when the driver has it (skipped on PowerVR).
     std::vector<const char*> exts(chained.ppEnabledExtensionNames, chained.ppEnabledExtensionNames + chained.enabledExtensionCount);
     bool feedback = false;
     if (g_bottom && cache_dir()) {
-        for (const char* e : exts) feedback |= !strcmp(e, VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME);
-        if (!feedback && has_extension(pd, VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME)) {
-            exts.push_back(VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME);
-            chained.ppEnabledExtensionNames = exts.data();
-            chained.enabledExtensionCount = static_cast<uint32_t>(exts.size());
-            feedback = true;
+        VkPhysicalDeviceProperties props{};
+        NEXT_I(inst, vkGetPhysicalDeviceProperties)(pd, &props);
+        const bool is_pvr = (props.vendorID == 0x1010);
+        if (!is_pvr) {
+            for (const char* e : exts) feedback |= !strcmp(e, VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME);
+            if (!feedback && has_extension(pd, VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME)) {
+                exts.push_back(VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME);
+                chained.ppEnabledExtensionNames = exts.data();
+                chained.enabledExtensionCount = static_cast<uint32_t>(exts.size());
+                feedback = true;
+            }
         }
     }
     std::vector<VkLayerDeviceLink> links(g_layers.size());

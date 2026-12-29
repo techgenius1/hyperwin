@@ -33,6 +33,7 @@
 #include "viogpu_adapter.h"
 #include "viogpu_device.h"
 #include "viogpu_pnp_fixup.h"
+#include "hwescape.h"
 #if !DBG
 #include "driver.tmh"
 #endif
@@ -451,7 +452,7 @@ VioGpu3DDdiGetNodeMetadata(_In_ CONST HANDLE hAdapter,
 
     // WDDMv2 packs the physical adapter index into the high word.
     NodeOrdinal = DXGKNODEMETADATA_GETNODEORDINAL(NodeOrdinal);
-    if (NodeOrdinal >= 1)
+    if (NodeOrdinal >= 2)
     {
         return STATUS_INVALID_PARAMETER;
     }
@@ -1080,6 +1081,22 @@ VioGpu3DSubmitCommand(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_SUBMITCOMMA
                                            pSubmitCommand->EngineOrdinal);
         return STATUS_SUCCESS;
     }
+    if (pSubmitCommand->NodeOrdinal == 1)
+    {
+        UINT busyUs = 0;
+        if (pSubmitCommand->pDmaBufferPrivateData &&
+            pSubmitCommand->DmaBufferPrivateDataSize >= sizeof(struct hw_util_dma_priv))
+        {
+            const struct hw_util_dma_priv *upriv =
+                (const struct hw_util_dma_priv *)pSubmitCommand->pDmaBufferPrivateData;
+            if (upriv->magic == HW_UTIL_DMA_MAGIC)
+            {
+                busyUs = upriv->busy_us;
+            }
+        }
+        pAdapter->SubmitUtilFence(pSubmitCommand->SubmissionFenceId, pSubmitCommand->EngineOrdinal, busyUs);
+        return STATUS_SUCCESS;
+    }
     return pAdapter->commander.SubmitCommand(pSubmitCommand);
 };
 #pragma code_seg(pop)
@@ -1267,6 +1284,34 @@ VioGpu3DSubmitCommandVirtual(_In_ CONST HANDLE hAdapter,
         pAdapter->CompleteFenceWithoutWork(pSubmitCommandVirtual->SubmissionFenceId,
                                            pSubmitCommandVirtual->NodeOrdinal,
                                            pSubmitCommandVirtual->EngineOrdinal);
+        return STATUS_SUCCESS;
+    }
+    if (pSubmitCommandVirtual->NodeOrdinal == 1)
+    {
+        UINT busyUs = 0;
+        if ((UINT)(pSubmitCommandVirtual->DmaBufferVirtualAddress >> 32) == HW_UTIL_DMA_MAGIC)
+        {
+            busyUs = (UINT)(pSubmitCommandVirtual->DmaBufferVirtualAddress & 0xFFFFFFFFULL);
+        }
+        else
+        {
+            const UINT privSize = pSubmitCommandVirtual->DmaBufferUmdPrivateDataSize
+                                      ? pSubmitCommandVirtual->DmaBufferUmdPrivateDataSize
+                                      : pSubmitCommandVirtual->DmaBufferPrivateDataSize;
+            if (pSubmitCommandVirtual->pDmaBufferPrivateData &&
+                privSize >= sizeof(struct hw_util_dma_priv))
+            {
+                const struct hw_util_dma_priv *upriv =
+                    (const struct hw_util_dma_priv *)pSubmitCommandVirtual->pDmaBufferPrivateData;
+                if (upriv->magic == HW_UTIL_DMA_MAGIC)
+                {
+                    busyUs = upriv->busy_us;
+                }
+            }
+        }
+        pAdapter->SubmitUtilFence(pSubmitCommandVirtual->SubmissionFenceId,
+                                  pSubmitCommandVirtual->EngineOrdinal,
+                                  busyUs);
         return STATUS_SUCCESS;
     }
     return pAdapter->commander.SubmitCommandVirtual(pSubmitCommandVirtual);
@@ -1668,6 +1713,12 @@ VioGpu3DDdiPreemptCommand(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_PREEMPT
               __FUNCTION__, pPreemptCommand->PreemptionFenceId,
               pPreemptCommand->NodeOrdinal, pPreemptCommand->EngineOrdinal));
 
+    if (pPreemptCommand->NodeOrdinal == 1)
+    {
+        pAdapter->PreemptUtilNode(pPreemptCommand->PreemptionFenceId, pPreemptCommand->EngineOrdinal);
+        return STATUS_SUCCESS;
+    }
+
     pAdapter->ReportDmaPreempted(pPreemptCommand->PreemptionFenceId,
                                  pPreemptCommand->NodeOrdinal,
                                  pPreemptCommand->EngineOrdinal);
@@ -1746,6 +1797,11 @@ VioGpu3DDdiQueryCurrentFence(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_QUERYCU
 
     VioGpuAdapter *pAdapter = VioGpuAdapter::FromHandle(hAdapter);
     VIOGPU_ASSERT_CHK(pAdapter != NULL);
+    if (pCurrentFence->NodeOrdinal == 1)
+    {
+        pCurrentFence->CurrentFence = pAdapter->QueryUtilFence();
+        return STATUS_SUCCESS;
+    }
     pCurrentFence->CurrentFence = InterlockedOr(&pAdapter->m_LastCompletedFenceId, 0);
 
     return STATUS_SUCCESS;
@@ -1761,6 +1817,12 @@ VioGpu3DDdiResetEngine(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_RESETENGINE *
     if (pResetEngine == NULL)
     {
         return STATUS_INVALID_PARAMETER;
+    }
+
+    if (pResetEngine->NodeOrdinal == 1)
+    {
+        pResetEngine->LastAbortedFenceId = pAdapter->ResetUtilNode();
+        return STATUS_SUCCESS;
     }
 
     // LastAbortedFenceId is [out] and must be written or the scheduler reads

@@ -73,6 +73,12 @@ extern "C" void hwgpu_host_set_current_program(const char* path);
 // games use HWD3D_DXVK_DIR when set and valid, otherwise the built-in DXVK-Sarek.
 namespace {
 uint64_t now_ns();
+thread_local uint64_t t_util_exclude_ns = 0;
+struct ScopedUtilExclude {
+    uint64_t t0;
+    ScopedUtilExclude() : t0(now_ns()) {}
+    ~ScopedUtilExclude() { t_util_exclude_ns += now_ns() - t0; }
+};
 constexpr unsigned kDxvkAbi = 1;  // dxvk-android.patch's hwd3d_abi_version
 struct Dxvk {
     std::string label;
@@ -573,10 +579,12 @@ struct Chan {
         ScanRingBuf& b = scan_ring[idx];
         if (!b.ahb) return;
         if (ps.overlay) {
+            ScopedUtilExclude ex_;
             hwgpu_host_show_window_buffer(slot, b.ahb, ps.w, ps.h,
                                           ps.ov_x, ps.ov_y, ps.ov_w, ps.ov_h,
                                           ps.ov_crop, pace);
         } else {
+            ScopedUtilExclude ex_;
             hwgpu_host_show_game_buffer(slot, generation, b.ahb, ps.w, ps.h, pace);
         }
     }
@@ -609,6 +617,7 @@ struct Chan {
                     release_pending(cur);
                 }
             } else {
+                ScopedUtilExclude ex_;
                 hwgpu_host_pace_vsync(slot, 1);
             }
         } else {
@@ -708,6 +717,7 @@ struct Chan {
     uint64_t presents = 0, ring_bytes = 0, answers = 0, staged_bytes = 0;
     int hole_logged = -1;
     uint64_t flushes = 0, stat_ns = 0, stat_received = 0, stat_presents = 0, stat_flushes = 0;
+    uint64_t busy_rem_ns = 0;
 
     static uint32_t handle(uint32_t i, uint16_t gen) { return i | (uint32_t(gen & 0xFFF) << 20); }
 
@@ -839,6 +849,14 @@ struct Chan {
             hwgpu_host_d3d_show(0);
         }
         void* p = o.ptr;
+        if (p == immediate) {
+            release_scan_fences();
+            immediate->Release();
+            immediate = nullptr;
+        }
+        if (sf_dev && p == sf_dev) {
+            release_scan_fences();
+        }
         if (p == cached_ctx1_src) {
             if (cached_ctx1) cached_ctx1->Release();
             cached_ctx1 = nullptr;
@@ -852,6 +870,25 @@ struct Chan {
         o.ident = nullptr;
         free_list.push_back(i);
         static_cast<IUnknown*>(p)->Release();
+    }
+
+    void release_scan_fences() {
+        if (sf_interop) {
+            for (size_t i = 0; i < kScanFences; i++) {
+                if (sf_fences[i] && sf_wait) sf_wait(sf_vkd, 1, &sf_fences[i], VK_TRUE, 100'000'000ULL);
+                if (sf_fences[i] && sf_destroy) sf_destroy(sf_vkd, sf_fences[i], nullptr);
+                sf_fences[i] = VK_NULL_HANDLE;
+            }
+            reinterpret_cast<IUnknown*>(sf_interop)->Release();
+            sf_interop = nullptr;
+        }
+        if (sf_dev) { sf_dev->Release(); sf_dev = nullptr; }
+        sf_vkd = VK_NULL_HANDLE;
+        sf_queue = VK_NULL_HANDLE;
+        sf_submit = nullptr;
+        sf_wait = nullptr;
+        sf_reset = nullptr;
+        sf_destroy = nullptr;
     }
 
     // What the program still held, newest first, as it would have let go.
@@ -943,16 +980,7 @@ struct Chan {
         for (auto& q : late_q) q.second->Release();
         late_q.clear();
         swap_scratch_dev = nullptr;
-        if (sf_interop) {
-            for (size_t i = 0; i < kScanFences; i++) {
-                if (sf_fences[i] && sf_wait) sf_wait(sf_vkd, 1, &sf_fences[i], VK_TRUE, 100'000'000ULL);
-                if (sf_fences[i] && sf_destroy) sf_destroy(sf_vkd, sf_fences[i], nullptr);
-                sf_fences[i] = VK_NULL_HANDLE;
-            }
-            reinterpret_cast<IUnknown*>(sf_interop)->Release();
-            sf_interop = nullptr;
-        }
-        if (sf_dev) { sf_dev->Release(); sf_dev = nullptr; }
+        release_scan_fences();
         if (immediate) {
             immediate->Release();
             immediate = nullptr;
@@ -1896,11 +1924,19 @@ int32_t create_device(Chan& c, uint32_t adapter_h, Rd& r, Wr& w) {
     ID3D11DeviceContext* ctx = nullptr;
     D3D_FEATURE_LEVEL level{};
     if (!dx.create_device) return E_FAIL;
+    static const D3D_FEATURE_LEVEL kDefLevels[] = {
+        D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
+    const D3D_FEATURE_LEVEL* req_levels = n ? levels : kDefLevels;
+    const UINT req_n = n ? UINT(n) : UINT(sizeof(kDefLevels) / sizeof(kDefLevels[0]));
     HRESULT hr = dx.create_device(static_cast<IDXGIAdapter*>(adapter),
-                                   adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels,
-                                   UINT(n), D3D11_SDK_VERSION, &dev, &level, &ctx);
+                                   adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, req_levels,
+                                   req_n, D3D11_SDK_VERSION, &dev, &level, &ctx);
     LOG("channel %u: D3D11CreateDevice 0x%x, feature level 0x%x", c.slot, unsigned(hr), unsigned(level));
-    if (ctx && !c.immediate) {
+    if (ctx && (!c.immediate || (c.is_desktop && c.immediate != ctx))) {
+        if (c.immediate) {
+            c.release_scan_fences();
+            c.immediate->Release();
+        }
         c.immediate = ctx;
         ctx->AddRef();
     }
@@ -1956,7 +1992,37 @@ struct Shared {
 };
 std::mutex g_shared_lock;
 std::map<uint32_t, std::shared_ptr<Shared>> g_shared;
+struct DroppedShare {
+    uint32_t id = 0;
+    std::shared_ptr<Shared> sp;
+    std::chrono::steady_clock::time_point dropped_at;
+};
+constexpr size_t kMaxDroppedShares = 32;
+constexpr auto kDroppedShareTtl = std::chrono::seconds(5);
+std::deque<DroppedShare> g_dropped_shared;
 uint32_t g_next_share = 1;
+
+std::vector<std::shared_ptr<Shared>> prune_dropped_locked(std::chrono::steady_clock::time_point now) {
+    std::vector<std::shared_ptr<Shared>> reaped;
+    while (!g_dropped_shared.empty() &&
+           (g_dropped_shared.size() > kMaxDroppedShares || now - g_dropped_shared.front().dropped_at > kDroppedShareTtl)) {
+        reaped.push_back(std::move(g_dropped_shared.front().sp));
+        g_dropped_shared.pop_front();
+    }
+    return reaped;
+}
+
+void keep_dropped_locked(uint32_t id, std::shared_ptr<Shared> sp, std::chrono::steady_clock::time_point now,
+                         std::vector<std::shared_ptr<Shared>>& reaped) {
+    // Keep recently closed :games AHardwareBuffers briefly so DWM's in-flight OpenSharedResource does not E_INVALIDARG.
+    if (hwgpu_host_role() == 1 && sp && sp->ahb && !sp->cpu_fallback) {
+        g_dropped_shared.push_back(DroppedShare{id, std::move(sp), now});
+        auto more = prune_dropped_locked(now);
+        reaped.insert(reaped.end(), std::make_move_iterator(more.begin()), std::make_move_iterator(more.end()));
+    } else if (sp) {
+        reaped.push_back(std::move(sp));
+    }
+}
 
 // ---- shared surfaces across the desktop and games processes ----
 // A program in the games process (a browser, say) shares its window's surfaces with DWM, which is in the desktop
@@ -1997,10 +2063,22 @@ void share_server() {
         uint32_t id = 0;
         if (recv(c, &id, sizeof id, MSG_WAITALL) == sizeof id) {
             std::shared_ptr<Shared> sp;
+            std::vector<std::shared_ptr<Shared>> reaped;
             {
+                const auto now = std::chrono::steady_clock::now();
                 std::lock_guard<std::mutex> g(g_shared_lock);
                 auto it = g_shared.find(id);
-                if (it != g_shared.end()) sp = it->second;
+                if (it != g_shared.end()) {
+                    sp = it->second;
+                } else {
+                    for (auto dit = g_dropped_shared.rbegin(); dit != g_dropped_shared.rend(); ++dit) {
+                        if (dit->id == id && now - dit->dropped_at <= kDroppedShareTtl) {
+                            sp = dit->sp;
+                            break;
+                        }
+                    }
+                }
+                reaped = prune_dropped_locked(now);
             }
             struct { int32_t status; D3D11_TEXTURE2D_DESC desc; } reply{};
             reply.status = (sp && sp->ahb && !sp->cpu_fallback) ? 0 : -1;
@@ -2553,6 +2631,17 @@ int32_t open_shared(Chan& c, uint32_t device, Rd& r, Wr& w) {
     return S_OK;
 }
 
+static ID3D11DeviceContext1* cached_ctx1_get(Chan& c, ID3D11DeviceContext* ctx) {
+    if (c.cached_ctx1_src == ctx && c.cached_ctx1) return c.cached_ctx1;
+    ID3D11DeviceContext1* c1 = nullptr;
+    if (FAILED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&c1))) || !c1)
+        return nullptr;
+    if (c.cached_ctx1) c.cached_ctx1->Release();
+    c.cached_ctx1_src = ctx;
+    c.cached_ctx1 = c1;
+    return c1;
+}
+
 // XSSetConstantBuffers1: constant buffers bound from a first constant (Direct3D 11.1). Direct2D binds
 // slices of one big buffer this way; the whole buffer from 0 drew wrong colours and no shapes.
 int32_t set_cb1(Chan& c, const hwd3d_call& call, Rd& r) {
@@ -2570,16 +2659,8 @@ int32_t set_cb1(Chan& c, const hwd3d_call& call, Rd& r) {
     for (UINT i = 0; i < n; i++) r.get(&first[i], 4);
     for (UINT i = 0; i < n; i++) r.get(&num[i], 4);
     if (!r.ok) return E_INVALIDARG;
-    ID3D11DeviceContext1* c1 = nullptr;
-    if (c.cached_ctx1_src == ctx && c.cached_ctx1) {
-        c1 = c.cached_ctx1;
-    } else {
-        if (FAILED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&c1))) || !c1)
-            return E_NOINTERFACE;
-        if (c.cached_ctx1) c.cached_ctx1->Release();
-        c.cached_ctx1_src = ctx;
-        c.cached_ctx1 = c1;
-    }
+    ID3D11DeviceContext1* c1 = cached_ctx1_get(c, ctx);
+    if (!c1) return E_NOINTERFACE;
     ID3D11Buffer* const* bufs = b.empty() ? nullptr : b.data();
     switch (call.method) {
     case 0: c1->VSSetConstantBuffers1(start, n, bufs, first, num); break;
@@ -2589,6 +2670,28 @@ int32_t set_cb1(Chan& c, const hwd3d_call& call, Rd& r) {
     case 4: c1->DSSetConstantBuffers1(start, n, bufs, first, num); break;
     case 5: c1->CSSetConstantBuffers1(start, n, bufs, first, num); break;
     }
+    return 0;
+}
+
+int32_t clear_view(Chan& c, const hwd3d_call& call, Rd& r) {
+    auto* ctx = static_cast<ID3D11DeviceContext*>(c.obj(call.object, HI_ID3D11DeviceContext));
+    if (!ctx || ctx == BAD) return E_INVALIDARG;
+    auto* view = static_cast<ID3D11View*>(c.obj(call.method, HI_ID3D11View));
+    if (!view || view == BAD) return E_INVALIDARG;
+    FLOAT color[4] = {};
+    r.get(color, 16);
+    UINT nrects = 0;
+    r.get(&nrects, 4);
+    if (!r.ok || nrects > 4096) return E_INVALIDARG;
+    SmallBuf<D3D11_RECT, 16> rects;
+    if (nrects) {
+        rects.resize(nrects);
+        r.get(rects.data(), nrects * sizeof(D3D11_RECT));
+        if (!r.ok) return E_INVALIDARG;
+    }
+    ID3D11DeviceContext1* c1 = cached_ctx1_get(c, ctx);
+    if (!c1) return E_NOINTERFACE;
+    c1->ClearView(view, color, nrects ? rects.data() : nullptr, nrects);
     return 0;
 }
 
@@ -2622,8 +2725,8 @@ int32_t finish_one(Chan& c, ID3D11Device* dev, bool late = false) {
     uint32_t polls = 0;
     while ((hr = ctx->GetData(q, &done, sizeof done, D3D11_ASYNC_GETDATA_DONOTFLUSH)) == S_FALSE &&
            std::chrono::steady_clock::now() < give_up) {
-        if (polls < 4) sched_yield();
-        else usleep(polls < 20 ? 100 : 250);
+        if (polls < 8) sched_yield();
+        else usleep(polls < 24 ? 50 : 150);
         polls++;
     }
     ctx->Release();
@@ -2884,6 +2987,51 @@ struct ScanoutDeliverer {
     }
 } g_scanout_deliver;
 
+// Presents desktop AHB frames to SurfaceFlinger asynchronously after finish() completes, keeping
+// only the newest frame so dwm.exe's channel never blocks on Binder IPC.
+struct DesktopShowDeliverer {
+    std::mutex mu;
+    std::condition_variable cv;
+    AHardwareBuffer* pending_ahb = nullptr;
+    uint32_t pending_w = 0, pending_h = 0;
+    bool has_pending = false;
+    bool started = false;
+    void enqueue(AHardwareBuffer* ahb, uint32_t w, uint32_t h) {
+        if (!ahb) return;
+        AHardwareBuffer_acquire(ahb);
+        std::lock_guard<std::mutex> l(mu);
+        if (!started) {
+            started = true;
+            std::thread([this]() { run(); }).detach();
+        }
+        if (has_pending && pending_ahb) AHardwareBuffer_release(pending_ahb);
+        pending_ahb = ahb;
+        pending_w = w;
+        pending_h = h;
+        has_pending = true;
+        cv.notify_one();
+    }
+    void run() {
+        for (;;) {
+            AHardwareBuffer* ahb = nullptr;
+            uint32_t w = 0, h = 0;
+            {
+                std::unique_lock<std::mutex> l(mu);
+                cv.wait(l, [&] { return has_pending; });
+                ahb = pending_ahb;
+                w = pending_w;
+                h = pending_h;
+                pending_ahb = nullptr;
+                has_pending = false;
+            }
+            if (ahb) {
+                hwgpu_host_show_buffer(ahb, w, h);
+                AHardwareBuffer_release(ahb);
+            }
+        }
+    }
+} g_desktop_show;
+
 static bool queue_fenced_scanout(Chan& c, AHardwareBuffer* ahb, uint32_t w, uint32_t h) {
     if (!c.immediate) return false;
     if (!c.sf_interop) {
@@ -3107,6 +3255,7 @@ int32_t scanout(Chan& c, const hwd3d_call& call, Rd& r, Wr& wr) {
         c.presents++;
         if (!c.is_desktop) {
             hwgpu_host_note_game_present(11);
+            ScopedUtilExclude ex_;
             hwgpu_host_pace_vsync(c.slot, 0);
         }
         return S_OK;
@@ -3273,6 +3422,7 @@ int32_t scanout(Chan& c, const hwd3d_call& call, Rd& r, Wr& wr) {
             ps.ctx11->AddRef();
             c.enqueue_pending_scan(ps);
         } else {
+            ScopedUtilExclude ex_;
             if (overlay) hwgpu_host_show_window_buffer(c.slot, buf.ahb, sd.Width, sd.Height, ov_x, ov_y, ov_w, ov_h, ov_crop, want_vsync);
             else hwgpu_host_show_game_buffer(c.slot, c.generation, buf.ahb, sd.Width, sd.Height, want_vsync);
         }
@@ -3440,14 +3590,21 @@ int32_t scanout(Chan& c, const hwd3d_call& call, Rd& r, Wr& wr) {
             }
         }
         // a windowed game's frame that DWM drew from: its GPU work has ended before the desktop's goes
-        if (c.is_desktop) hwgpu_host_wait_game_frames(100);
+        if (c.is_desktop) {
+            ScopedUtilExclude ex_;
+            hwgpu_host_wait_game_frames(100);
+        }
         finish(c, odev);
         if (odev) odev->Release();
     } else if (sp->cpu_fallback) {
         sync_owner_to_ahb(*sp);
     }
-    if (games_proc) hwgpu_host_show_game_buffer(c.slot, c.generation, show_ahb, w, h, hwgpu_host_vsync());
-    else hwgpu_host_show_buffer(show_ahb, w, h);
+    if (games_proc) {
+        ScopedUtilExclude ex_;
+        hwgpu_host_show_game_buffer(c.slot, c.generation, show_ahb, w, h, hwgpu_host_vsync());
+    } else {
+        g_desktop_show.enqueue(show_ahb, w, h);
+    }
     AHardwareBuffer_release(ahb);
     if (tell) LOG("channel %u: screen frame %llu on the layer", c.slot, (unsigned long long)c.presents + 1);
     c.presents++;
@@ -3576,12 +3733,13 @@ void cut_hole(Chan& c, uint32_t id, AHardwareBuffer* ahb, const D3D11_TEXTURE2D_
 // their own import, and the screen keeps what it shows. Without this every swap chain DWM rebuilt stayed
 // in phone memory until DWM's channel closed.
 void drop_shared_object(uint32_t slot, uint32_t object) {
-    std::shared_ptr<Shared> dead;
+    std::vector<std::shared_ptr<Shared>> reaped;
     {
+        const auto now = std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> g(g_shared_lock);
         for (auto it = g_shared.begin(); it != g_shared.end(); ++it) {
             if (it->second->owner == slot && it->second->object == object) {
-                dead = std::move(it->second);
+                keep_dropped_locked(it->first, std::move(it->second), now, reaped);
                 g_shared.erase(it);
                 break;
             }
@@ -3619,12 +3777,13 @@ void drop_d9_share(uint32_t id) {
 }
 
 void drop_shared(uint32_t slot) {
-    std::vector<std::shared_ptr<Shared>> dead;
+    std::vector<std::shared_ptr<Shared>> reaped;
     {
+        const auto now = std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> g(g_shared_lock);
         for (auto it = g_shared.begin(); it != g_shared.end();) {
             if (it->second->owner == slot) {
-                dead.push_back(std::move(it->second));
+                keep_dropped_locked(it->first, std::move(it->second), now, reaped);
                 it = g_shared.erase(it);
             } else {
                 ++it;
@@ -3970,7 +4129,7 @@ bool handle(Chan& c, const uint8_t* mdata, size_t msize) {
             hwd3d_batch_rec rec{};
             r.get(&rec, sizeof rec);
             if (!r.ok || (rec.len & 3) || uint64_t(r.end - r.p) < rec.len) return false;
-            if (rec.op != HWD3D_OP_CALL && rec.op != HWD3D_OP_SET_CB1 && rec.op != HWD3D_OP_RELEASE) return false;
+            if (rec.op != HWD3D_OP_CALL && rec.op != HWD3D_OP_SET_CB1 && rec.op != HWD3D_OP_CLEAR_VIEW && rec.op != HWD3D_OP_RELEASE) return false;
             hwd3d_msg sub_h{uint32_t(sizeof(hwd3d_call) + rec.len), HWD3D_MAGIC, uint16_t(rec.op), HWD3D_NO_REPLY, h.seq};
             hwd3d_call sub_call{sub_h, rec.object, rec.method};
             Rd sub{r.p, r.p + rec.len};
@@ -4006,6 +4165,7 @@ bool handle(Chan& c, const uint8_t* mdata, size_t msize) {
     case HWD3D_OP_OPEN_SHARED:
     case HWD3D_OP_SCANOUT:
     case HWD3D_OP_SET_CB1:
+    case HWD3D_OP_CLEAR_VIEW:
     case HWD3D_OP_D9:
     case HWD3D_OP_CURSOR:
     case HWD3D_OP_FINISH: {
@@ -4107,6 +4267,7 @@ int32_t handle_call(Chan& c, const hwd3d_msg& h, const hwd3d_call& call, Rd& r, 
             st = finish(c, dev_for_finish, late[0] == '1');
             if (game_shared_present) {
                 hwgpu_host_note_game_present(11);
+                ScopedUtilExclude ex_;
                 hwgpu_host_pace_vsync(c.slot, 0);
             }
             // The last numbered read-back sent before it (scanout method 3): number, result, pitch, rows.
@@ -4128,6 +4289,8 @@ int32_t handle_call(Chan& c, const hwd3d_msg& h, const hwd3d_call& call, Rd& r, 
             }
         } else if (h.op == HWD3D_OP_SET_CB1) {
             st = set_cb1(c, call, r);
+        } else if (h.op == HWD3D_OP_CLEAR_VIEW) {
+            st = clear_view(c, call, r);
         } else if ((call.method == 124u /* ID3D11DeviceContext::CopySubresourceRegion (hwd3d_methods.h) */ ||
                     call.method == 125u /* ID3D11DeviceContext::CopyResource */) &&
                    [&]() {
@@ -4668,7 +4831,23 @@ void serve(Chan& c, std::vector<uint8_t>& m, bool ok) {
             busy_begin(slot, msg_ptr, msg_len);
             const uint64_t answers0 = c.answers;
             t_batch_prof = pf ? &prof.bp : nullptr;
+            hwd3d_msg mh_op{};
+            if (msg_len >= sizeof(hwd3d_msg)) memcpy(&mh_op, msg_ptr, sizeof mh_op);
+            const bool bill_util =
+                mh_op.op == HWD3D_OP_CALL || mh_op.op == HWD3D_OP_BATCH || mh_op.op == HWD3D_OP_SCANOUT ||
+                mh_op.op == HWD3D_OP_FINISH || mh_op.op == HWD3D_OP_CLEAR_VIEW || mh_op.op == HWD3D_OP_SET_CB1 ||
+                mh_op.op == HWD3D_OP_D9 || mh_op.op == HWD3D_OP_VIDEO;
+            t_util_exclude_ns = 0;
+            const uint64_t t_handle0 = now_ns();
             ok = handle(c, msg_ptr, msg_len);
+            const uint64_t t_handle_dt = now_ns() - t_handle0;
+            if (bill_util) {
+                const uint64_t work_ns = (t_handle_dt > t_util_exclude_ns) ? (t_handle_dt - t_util_exclude_ns) : 0;
+                c.busy_rem_ns += work_ns;
+                const uint64_t us = c.busy_rem_ns / 1000ull;
+                c.busy_rem_ns %= 1000ull;
+                if (us) __atomic_fetch_add(&ctl->gpu_busy_us, us, std::memory_order_relaxed);
+            }
             t_batch_prof = nullptr;
             busy_end(slot);
             if (pf) {

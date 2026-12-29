@@ -14,6 +14,7 @@
 #include <string.h>
 #include <time.h>
 #include <sys/prctl.h>
+#include <sys/system_properties.h>
 #include <pthread.h>
 
 #include <algorithm>
@@ -763,6 +764,19 @@ static bool handle_hello(Chan& c, const hwvk_msg& hdr, const uint8_t* payload, s
     c.avail_dev_exts.resize(ext_n);
     if (ext_n) c.enumDevExt(c.pd, nullptr, &ext_n, c.avail_dev_exts.data());
 
+    bool is_pvr = (props.vendorID == 0x1010);
+    uint32_t drv_id = 0;
+    if (c.getPdProps2) {
+        VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES, nullptr};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv};
+        c.getPdProps2(c.pd, &p2);
+        drv_id = uint32_t(drv.driverID);
+        if (drv.driverID == VK_DRIVER_ID_IMAGINATION_PROPRIETARY) is_pvr = true;
+    }
+    char pvr_prop[PROP_VALUE_MAX] = "";
+    __system_property_get("debug.hwgpu.pvr_compat", pvr_prop);
+    const bool pvr_compat = is_pvr && pvr_prop[0] != '0';
+
     /* Advertise VK_KHR_swapchain + extensions whose entrypoints are implemented (or pure SPIR-V/feature) */
     static const char* const kAllowExts[] = {
         "VK_KHR_maintenance1", "VK_KHR_maintenance2", "VK_KHR_maintenance3",
@@ -786,6 +800,7 @@ static bool handle_hello(Chan& c, const hwvk_msg& hdr, const uint8_t* payload, s
         out_exts.push_back(sc);
     }
     for (const char* name : kAllowExts) {
+        if (pvr_compat && strcmp(name, "VK_EXT_custom_border_color") == 0) continue;
         for (const auto& e : c.avail_dev_exts) {
             if (strcmp(e.extensionName, name) == 0) {
                 hwvk_ext_prop ep{};
@@ -934,7 +949,7 @@ static bool handle_hello(Chan& c, const hwvk_msg& hdr, const uint8_t* payload, s
         if (fr2.nullDescriptor) ef |= HWVK_FEAT_ROBUSTNESS2_NULL_DESC;
         if (fdiv.vertexAttributeInstanceRateDivisor) ef |= HWVK_FEAT_VTX_DIVISOR;
         if (fdepth.depthClipEnable) ef |= HWVK_FEAT_DEPTH_CLIP_ENABLE;
-        if (fbc.customBorderColors && fbc.customBorderColorWithoutFormat) ef |= HWVK_FEAT_CUSTOM_BORDER_COLOR;
+        if (!pvr_compat && fbc.customBorderColors && fbc.customBorderColorWithoutFormat) ef |= HWVK_FEAT_CUSTOM_BORDER_COLOR;
         if (fdr.dynamicRendering) ef |= HWVK_FEAT_DYNAMIC_RENDERING;
         if (fm5.maintenance5) ef |= HWVK_FEAT_MAINTENANCE5;
         rep->ext_flags = ef;
@@ -949,7 +964,8 @@ static bool handle_hello(Chan& c, const hwvk_msg& hdr, const uint8_t* payload, s
     memcpy(dst, fmts, sizeof(fmts)); dst += sizeof(fmts);
     if (!out_exts.empty()) memcpy(dst, out_exts.data(), out_exts.size() * sizeof(hwvk_ext_prop));
 
-    LOGI("channel %u HELLO ok: %s api=0x%x exts=%zu", c.slot, props.deviceName, rep->api_version, out_exts.size());
+    LOGI("channel %u HELLO ok: %s api=0x%x vendor=0x%x driver=%u pvr=%d exts=%zu",
+         c.slot, props.deviceName, rep->api_version, props.vendorID, drv_id, pvr_compat ? 1 : 0, out_exts.size());
     return c.send(out.data(), out.size());
 }
 

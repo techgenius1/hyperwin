@@ -14,7 +14,14 @@ enum class BindingCategory(val label: String) {
     NONE("None"),
     GAMEPAD("Gamepad"),
     KEYBOARD("Keyboard"),
-    MOUSE("Mouse"),
+    MOUSE("Mouse");
+
+    fun displayLabel(ctx: Context): String = when (this) {
+        NONE -> ctx.getString(R.string.controls_cat_none)
+        GAMEPAD -> ctx.getString(R.string.controls_cat_gamepad)
+        KEYBOARD -> ctx.getString(R.string.controls_cat_keyboard)
+        MOUSE -> ctx.getString(R.string.controls_cat_mouse)
+    }
 }
 
 enum class TouchBinding(
@@ -152,6 +159,46 @@ enum class TouchBinding(
     KEY_PERIOD(".", ".", BindingCategory.KEYBOARD, KeyEvent.KEYCODE_PERIOD),
     KEY_SLASH("/", "/", BindingCategory.KEYBOARD, KeyEvent.KEYCODE_SLASH);
 
+    fun displayLabel(ctx: Context): String = when (this) {
+        NONE -> ctx.getString(R.string.controls_cat_none)
+        MOUSE_LEFT_BUTTON -> ctx.getString(R.string.controls_bind_mouse_left)
+        MOUSE_RIGHT_BUTTON -> ctx.getString(R.string.controls_bind_mouse_right)
+        MOUSE_MIDDLE_BUTTON -> ctx.getString(R.string.controls_bind_mouse_middle)
+        MOUSE_MOVE_UP -> ctx.getString(R.string.controls_bind_mouse_up)
+        MOUSE_MOVE_RIGHT -> ctx.getString(R.string.controls_bind_mouse_right_move)
+        MOUSE_MOVE_DOWN -> ctx.getString(R.string.controls_bind_mouse_down)
+        MOUSE_MOVE_LEFT -> ctx.getString(R.string.controls_bind_mouse_left_move)
+        MOUSE_SCROLL_UP -> ctx.getString(R.string.controls_bind_scroll_up)
+        MOUSE_SCROLL_DOWN -> ctx.getString(R.string.controls_bind_scroll_down)
+        GAMEPAD_BUTTON_START -> ctx.getString(R.string.controls_bind_gamepad_start)
+        GAMEPAD_BUTTON_SELECT -> ctx.getString(R.string.controls_bind_gamepad_select)
+        GAMEPAD_BUTTON_GUIDE -> ctx.getString(R.string.controls_bind_gamepad_guide)
+        GAMEPAD_DPAD_UP -> ctx.getString(R.string.controls_bind_dpad_up)
+        GAMEPAD_DPAD_RIGHT -> ctx.getString(R.string.controls_bind_dpad_right)
+        GAMEPAD_DPAD_DOWN -> ctx.getString(R.string.controls_bind_dpad_down)
+        GAMEPAD_DPAD_LEFT -> ctx.getString(R.string.controls_bind_dpad_left)
+        GAMEPAD_LEFT_THUMB_UP -> ctx.getString(R.string.controls_bind_lstick_up)
+        GAMEPAD_LEFT_THUMB_RIGHT -> ctx.getString(R.string.controls_bind_lstick_right)
+        GAMEPAD_LEFT_THUMB_DOWN -> ctx.getString(R.string.controls_bind_lstick_down)
+        GAMEPAD_LEFT_THUMB_LEFT -> ctx.getString(R.string.controls_bind_lstick_left)
+        GAMEPAD_RIGHT_THUMB_UP -> ctx.getString(R.string.controls_bind_rstick_up)
+        GAMEPAD_RIGHT_THUMB_RIGHT -> ctx.getString(R.string.controls_bind_rstick_right)
+        GAMEPAD_RIGHT_THUMB_DOWN -> ctx.getString(R.string.controls_bind_rstick_down)
+        GAMEPAD_RIGHT_THUMB_LEFT -> ctx.getString(R.string.controls_bind_rstick_left)
+        KEY_SPACE -> ctx.getString(R.string.controls_bind_key_space)
+        KEY_SHIFT_L -> ctx.getString(R.string.controls_bind_key_shift_l)
+        KEY_SHIFT_R -> ctx.getString(R.string.controls_bind_key_shift_r)
+        KEY_CTRL_L -> ctx.getString(R.string.controls_bind_key_ctrl_l)
+        KEY_CTRL_R -> ctx.getString(R.string.controls_bind_key_ctrl_r)
+        KEY_ALT_L -> ctx.getString(R.string.controls_bind_key_alt_l)
+        KEY_ALT_R -> ctx.getString(R.string.controls_bind_key_alt_r)
+        KEY_UP -> ctx.getString(R.string.controls_bind_key_up)
+        KEY_DOWN -> ctx.getString(R.string.controls_bind_key_down)
+        KEY_LEFT -> ctx.getString(R.string.controls_bind_key_left)
+        KEY_RIGHT -> ctx.getString(R.string.controls_bind_key_right)
+        else -> label
+    }
+
     /** Controller names change presentation only; saved bindings keep their positional meaning. */
     fun controllerLabel(playStation: Boolean): String = when (this) {
         GAMEPAD_BUTTON_A -> if (playStation) "✕" else "A"
@@ -211,6 +258,14 @@ enum class ElementType(val label: String) {
     TRACKPAD("Trackpad"),
     RANGE_BUTTON("Range Button");
 
+    fun displayLabel(ctx: Context): String = when (this) {
+        BUTTON -> ctx.getString(R.string.controls_type_button)
+        D_PAD -> ctx.getString(R.string.controls_type_dpad)
+        STICK -> ctx.getString(R.string.controls_type_stick)
+        TRACKPAD -> ctx.getString(R.string.controls_type_trackpad)
+        RANGE_BUTTON -> ctx.getString(R.string.controls_type_range_button)
+    }
+
     companion object {
         fun fromName(name: String?): ElementType = entries.firstOrNull { it.name == name } ?: BUTTON
     }
@@ -221,6 +276,13 @@ enum class ElementShape(val label: String) {
     RECT("Rectangle"),
     ROUND_RECT("Rounded Rect"),
     SQUARE("Square");
+
+    fun displayLabel(ctx: Context): String = when (this) {
+        CIRCLE -> ctx.getString(R.string.controls_shape_circle)
+        RECT -> ctx.getString(R.string.controls_shape_rect)
+        ROUND_RECT -> ctx.getString(R.string.controls_shape_round_rect)
+        SQUARE -> ctx.getString(R.string.controls_shape_square)
+    }
 
     companion object {
         fun fromName(name: String?): ElementShape = entries.firstOrNull { it.name == name } ?: CIRCLE
@@ -254,6 +316,12 @@ enum class ElementRange(val label: String, val bindings: List<TouchBinding>) {
             TouchBinding.KEY_F9, TouchBinding.KEY_F10, TouchBinding.KEY_F11, TouchBinding.KEY_F12,
         ),
     );
+
+    fun displayLabel(ctx: Context): String = when (this) {
+        FROM_0_TO_9 -> ctx.getString(R.string.controls_range_0_to_9)
+        FROM_A_TO_Z -> ctx.getString(R.string.controls_range_a_to_z)
+        FROM_F1_TO_F12 -> ctx.getString(R.string.controls_range_f1_to_f12)
+    }
 
     companion object {
         fun fromName(name: String?): ElementRange = entries.firstOrNull { it.name == name } ?: FROM_0_TO_9
@@ -411,11 +479,11 @@ object TouchControlsManager {
         val folder = dir(ctx)
         val existing = folder.listFiles { f -> f.isFile && f.name.endsWith(".icp") }
         if (existing != null && existing.isNotEmpty()) return
-        defaultProfiles().forEach { saveProfile(ctx, it) }
+        defaultProfiles(ctx).forEach { saveProfile(ctx, it) }
     }
 
     fun resetDefaults(ctx: Context) {
-        defaultProfiles().forEach { saveProfile(ctx, it) }
+        defaultProfiles(ctx).forEach { saveProfile(ctx, it) }
     }
 
     fun listProfiles(ctx: Context): List<ControlsProfile> {
@@ -441,13 +509,13 @@ object TouchControlsManager {
     private fun nextId(ctx: Context): Int = (listProfiles(ctx).maxOfOrNull { it.id } ?: 0) + 1
 
     fun createProfile(ctx: Context, name: String): ControlsProfile {
-        val p = ControlsProfile(nextId(ctx), name.trim().ifEmpty { "Custom" })
+        val p = ControlsProfile(nextId(ctx), name.trim().ifEmpty { ctx.getString(R.string.controls_profile_custom) })
         saveProfile(ctx, p)
         return p
     }
 
     fun duplicateProfile(ctx: Context, source: ControlsProfile): ControlsProfile {
-        val copy = source.deepCopy(nextId(ctx), "${source.name} (Copy)")
+        val copy = source.deepCopy(nextId(ctx), ctx.getString(R.string.controls_profile_copy_suffix, source.name))
         saveProfile(ctx, copy)
         return copy
     }
@@ -514,11 +582,11 @@ object TouchControlsManager {
         y = y,
     )
 
-    fun defaultProfiles(): List<ControlsProfile> = listOf(
+    fun defaultProfiles(ctx: Context? = null): List<ControlsProfile> = listOf(
         // 1: Virtual Gamepad (full Xbox 360 / DualShock layout matching Winlator's controls-3.icp)
         ControlsProfile(
             id = 1,
-            name = "Virtual Gamepad",
+            name = ctx?.getString(R.string.controls_profile_virtual_gamepad) ?: "Virtual Gamepad",
             cursorSpeed = 1.0f,
             elements = mutableListOf(
                 // Left stick & D-Pad
@@ -560,7 +628,7 @@ object TouchControlsManager {
         // 2: FPS (WASD + Mouse Look)
         ControlsProfile(
             id = 2,
-            name = "FPS (WASD + Mouse)",
+            name = ctx?.getString(R.string.controls_profile_fps) ?: "FPS (WASD + Mouse)",
             cursorSpeed = 1.2f,
             elements = mutableListOf(
                 pad4(
@@ -598,7 +666,7 @@ object TouchControlsManager {
         // 3: RTS
         ControlsProfile(
             id = 3,
-            name = "RTS",
+            name = ctx?.getString(R.string.controls_profile_rts) ?: "RTS",
             cursorSpeed = 1.0f,
             elements = mutableListOf(
                 pad4(
@@ -629,7 +697,7 @@ object TouchControlsManager {
         // 4: Template (12 Buttons)
         ControlsProfile(
             id = 4,
-            name = "Template (12 Buttons)",
+            name = ctx?.getString(R.string.controls_profile_template_12) ?: "Template (12 Buttons)",
             cursorSpeed = 1.0f,
             elements = mutableListOf(
                 pad4(

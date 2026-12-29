@@ -36,26 +36,31 @@ object VmAccess {
 
     private fun ask(a: Activity) {
         val state = when { !installed(a) -> 0; !running() -> 1; else -> 2 }
-        val steps = "Windows runs in a virtual machine, and Android only lets a computer or a helper app switch that on for an app. This is a one-time step.\n\n" + when (state) {
-            0 -> "The easy way is Shizuku. Install it, start it from Wireless debugging, then come back here."
-            1 -> "Shizuku is installed but not running. Open it, start it, then come back here."
-            else -> "Shizuku is ready. Tap Allow to switch it on."
-        } + "\n\nNo Shizuku? Copy the adb command and run it from a computer once."
+        val stepLine = when (state) {
+            0 -> a.getString(R.string.vm_access_shizuku_install)
+            1 -> a.getString(R.string.vm_access_shizuku_start)
+            else -> a.getString(R.string.vm_access_shizuku_ready)
+        }
+        val steps = "${a.getString(R.string.vm_access_intro)}\n\n$stepLine\n\n${a.getString(R.string.vm_access_adb_hint)}"
         MaterialAlertDialogBuilder(a)
-            .setTitle("Allow virtual machines")
+            .setTitle(a.getString(R.string.vm_access_title))
             .setMessage(steps)
-            .setPositiveButton(when (state) { 0 -> "Get Shizuku"; 1 -> "Open Shizuku"; else -> "Allow" }) { _, _ ->
+            .setPositiveButton(when (state) {
+                0 -> a.getString(R.string.vm_access_btn_get_shizuku)
+                1 -> a.getString(R.string.vm_access_btn_open_shizuku)
+                else -> a.getString(R.string.vm_access_btn_allow)
+            }) { _, _ ->
                 when (state) {
                     0 -> a.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(SHIZUKU_PAGE)))
                     1 -> a.packageManager.getLaunchIntentForPackage(SHIZUKU)?.let { a.startActivity(it) }
                     else -> grant(a)
                 }
             }
-            .setNeutralButton("Copy adb command") { _, _ ->
+            .setNeutralButton(a.getString(R.string.vm_access_btn_copy_adb)) { _, _ ->
                 (a.getSystemService(ClipboardManager::class.java)).setPrimaryClip(ClipData.newPlainText("adb", adbCommand(a)))
-                Toast.makeText(a, "Copied. Run it once, then start Windows again.", Toast.LENGTH_LONG).show()
+                Toast.makeText(a, a.getString(R.string.vm_access_toast_adb_copied), Toast.LENGTH_LONG).show()
             }
-            .setNegativeButton("Cancel", null)
+            .setNegativeButton(a.getString(R.string.common_cancel), null)
             .show()
     }
 
@@ -66,7 +71,7 @@ object VmAccess {
                 Shizuku.removeRequestPermissionResultListener(this)
                 a.runOnUiThread {
                     if (grantResult == PackageManager.PERMISSION_GRANTED) runGrants(a)
-                    else Toast.makeText(a, "Shizuku was not allowed to help.", Toast.LENGTH_LONG).show()
+                    else Toast.makeText(a, a.getString(R.string.vm_access_toast_shizuku_denied), Toast.LENGTH_LONG).show()
                 }
             }
         })
@@ -78,11 +83,11 @@ object VmAccess {
             val failure = PERMS.firstNotNullOfOrNull { perm -> shell(arrayOf("pm", "grant", a.packageName, perm)) }
             a.runOnUiThread {
                 if (failure != null) {
-                    MaterialAlertDialogBuilder(a).setTitle("It did not work")
-                        .setMessage("This phone may not support virtual machines.\n\n$failure").setPositiveButton("OK", null).show()
+                    MaterialAlertDialogBuilder(a).setTitle(a.getString(R.string.vm_access_failed_title))
+                        .setMessage(a.getString(R.string.vm_access_failed_msg, failure)).setPositiveButton(a.getString(R.string.common_ok), null).show()
                 } else {
                     // The group id that opens the VM service only reaches a new process.
-                    Toast.makeText(a, "Done. Restarting the app.", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(a, a.getString(R.string.vm_access_toast_restarting), Toast.LENGTH_SHORT).show()
                     a.startActivity(a.packageManager.getLaunchIntentForPackage(a.packageName)!!
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
                     android.os.Process.killProcess(android.os.Process.myPid())

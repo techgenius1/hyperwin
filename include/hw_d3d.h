@@ -49,6 +49,7 @@
 #define HWD3D_OP_CURSOR         0x001Bu   /* width, height, hot_x, hot_y, width*height*4 RGBA bytes; no answer */
 #define HWD3D_OP_BATCH          0x001Cu   /* packed async calls (struct hwd3d_batch_rec + body); applied in order, none answered */
 #define HWD3D_OP_VIDEO          0x001Du   /* synchronous D3D11 Video command; payload uses the bounded structs below */
+#define HWD3D_OP_CLEAR_VIEW     0x001Eu   /* object: context, method: view handle; float color[4], u32 nrects, D3D11_RECT[nrects] */
 enum hwd3d9_method {
     HWD3D9_CREATE_DEVICE = 1,  /* -> device handle, D3DCAPS9 */
     HWD3D9_FORMATS,            /* n, D3DFORMATs -> n HWD3D9_FMT_* masks */

@@ -45,8 +45,32 @@ internal object LayerSettingsDialog {
         fun text(appearance: Int, value: String, color: Int = M.attr.colorOnSurface) =
             Ui.text(ctx, appearance, color, value)
 
+        fun settingLabel(setting: LayerSettings.Setting): String =
+            if (entry.id == "fsr1" && setting.key == "sharpness") ctx.getString(R.string.layer_fsr1_sharpness_label)
+            else setting.label
+
+        fun settingDescription(setting: LayerSettings.Setting): String =
+            if (entry.id == "fsr1" && setting.key == "sharpness") ctx.getString(R.string.layer_fsr1_sharpness_desc)
+            else setting.description
+
+        fun optionLabel(setting: LayerSettings.Setting, option: LayerSettings.Option): String =
+            if (entry.id == "fsr1" && setting.key == "sharpness") when (option.key) {
+                "0.2" -> ctx.getString(R.string.layer_fsr1_sharp_label)
+                "1.0" -> ctx.getString(R.string.layer_fsr1_normal_label)
+                "2.0" -> ctx.getString(R.string.layer_fsr1_soft_label)
+                else -> option.label
+            } else option.label
+
+        fun optionDescription(setting: LayerSettings.Setting, option: LayerSettings.Option): String =
+            if (entry.id == "fsr1" && setting.key == "sharpness") when (option.key) {
+                "0.2" -> ctx.getString(R.string.layer_fsr1_sharp_desc)
+                "1.0" -> ctx.getString(R.string.layer_fsr1_normal_desc)
+                "2.0" -> ctx.getString(R.string.layer_fsr1_soft_desc)
+                else -> option.description
+            } else option.description
+
         if (manifest.presets.isNotEmpty()) {
-            root.addView(text(M.attr.textAppearanceLabelLarge, "Presets", M.attr.colorOnSurfaceVariant))
+            root.addView(text(M.attr.textAppearanceLabelLarge, ctx.getString(R.string.layer_dialog_presets), M.attr.colorOnSurfaceVariant))
             val choices = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
             for (preset in manifest.presets) {
                 choices.addView(Ui.button(ctx, preset.label, M.attr.materialButtonOutlinedStyle) {
@@ -69,9 +93,11 @@ internal object LayerSettingsDialog {
                 orientation = LinearLayout.VERTICAL
                 if (target.childCount > 0) setPadding(0, ctx.dp(16), 0, 0)
             }
-            block.addView(text(M.attr.textAppearanceBodyLarge, setting.label))
-            if (setting.description.isNotEmpty()) block.addView(text(M.attr.textAppearanceBodySmall,
-                setting.description, M.attr.colorOnSurfaceVariant).apply { setPadding(0, ctx.dp(2), 0, ctx.dp(6)) })
+            val labelText = settingLabel(setting)
+            val descText = settingDescription(setting)
+            block.addView(text(M.attr.textAppearanceBodyLarge, labelText))
+            if (descText.isNotEmpty()) block.addView(text(M.attr.textAppearanceBodySmall,
+                descText, M.attr.colorOnSurfaceVariant).apply { setPadding(0, ctx.dp(2), 0, ctx.dp(6)) })
             val current = draft[setting.key] ?: setting.defaultValue
             when (setting.type) {
                 "BOOL" -> {
@@ -82,15 +108,15 @@ internal object LayerSettingsDialog {
                 "ENUM" -> {
                     if (setting.options.size <= 3) {
                         val selectedDescription = text(M.attr.textAppearanceBodySmall, "", M.attr.colorOnSurfaceVariant)
-                        val selector = Ui.segmented(ctx, setting.options.map { it.label },
+                        val selector = Ui.segmented(ctx, setting.options.map { optionLabel(setting, it) },
                             setting.options.indexOfFirst { it.key == current }.coerceAtLeast(0)) { index ->
                             val option = setting.options[index]
                             draft[setting.key] = option.key
-                            selectedDescription.text = option.description
+                            selectedDescription.text = optionDescription(setting, option)
                         }
                         block.addView(selector, LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP).apply { topMargin = ctx.dp(8) })
                         block.addView(selectedDescription.apply {
-                            text = setting.options.firstOrNull { it.key == current }?.description.orEmpty()
+                            text = setting.options.firstOrNull { it.key == current }?.let { optionDescription(setting, it) }.orEmpty()
                             setPadding(0, ctx.dp(4), 0, 0)
                         })
                         setters[setting.key] = { value ->
@@ -101,13 +127,14 @@ internal object LayerSettingsDialog {
                         val ids = setting.options.map { View.generateViewId() }
                         val radios = RadioGroup(ctx).apply { orientation = RadioGroup.VERTICAL }
                         setting.options.forEachIndexed { index, option ->
+                            val optDesc = optionDescription(setting, option)
                             radios.addView(RadioButton(ctx).apply {
                                 id = ids[index]
-                                text = option.label
+                                text = optionLabel(setting, option)
                                 isChecked = option.key == current
                             })
-                            if (option.description.isNotEmpty()) radios.addView(text(M.attr.textAppearanceBodySmall,
-                                option.description, M.attr.colorOnSurfaceVariant).apply {
+                            if (optDesc.isNotEmpty()) radios.addView(text(M.attr.textAppearanceBodySmall,
+                                optDesc, M.attr.colorOnSurfaceVariant).apply {
                                 setPadding(ctx.dp(36), 0, 0, ctx.dp(4))
                             })
                         }
@@ -140,7 +167,7 @@ internal object LayerSettingsDialog {
                     } else {
                         val type = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED or
                             if (setting.type == "FLOAT") InputType.TYPE_NUMBER_FLAG_DECIMAL else 0
-                        val (field, edit) = Ui.field(ctx, setting.label, current, type)
+                        val (field, edit) = Ui.field(ctx, labelText, current, type)
                         field.setPadding(0, ctx.dp(6), 0, 0)
                         edit.addTextChangedListener(object : TextWatcher {
                             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
@@ -157,30 +184,30 @@ internal object LayerSettingsDialog {
 
         standard.forEach { addSetting(it, root) }
         if (advanced.isNotEmpty()) {
-            val more = Ui.button(ctx, "Show more settings", M.attr.materialButtonOutlinedStyle) { }
+            val more = Ui.button(ctx, ctx.getString(R.string.layer_dialog_show_more), M.attr.materialButtonOutlinedStyle) { }
             val advancedBox = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
             advanced.forEach { addSetting(it, advancedBox) }
             more.setOnClickListener {
                 val showing = advancedBox.visibility != View.VISIBLE
                 advancedBox.visibility = if (showing) View.VISIBLE else View.GONE
-                more.text = if (showing) "Show fewer settings" else "Show more settings"
+                more.text = ctx.getString(if (showing) R.string.layer_dialog_show_fewer else R.string.layer_dialog_show_more)
             }
             root.addView(more, LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP).apply { topMargin = ctx.dp(8) })
             root.addView(advancedBox)
         }
         if (windowsRunning) root.addView(text(M.attr.textAppearanceBodySmall,
-            "Applying changes restarts the games graphics service and interrupts games using it.",
+            ctx.getString(R.string.layer_dialog_restart_warning),
             M.attr.colorOnSurfaceVariant).apply { setPadding(0, ctx.dp(16), 0, 0) })
-        if (onRemove != null) root.addView(Ui.button(ctx, "Remove layer", M.attr.materialButtonOutlinedStyle) {
+        if (onRemove != null) root.addView(Ui.button(ctx, ctx.getString(R.string.layer_dialog_remove), M.attr.materialButtonOutlinedStyle) {
             onRemove()
         }, LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP).apply { topMargin = ctx.dp(16) })
 
         val dialog = MaterialAlertDialogBuilder(ctx)
-            .setTitle(entry.label)
+            .setTitle(entry.displayLabel(ctx))
             .setView(scroll)
-            .setNegativeButton("Cancel", null)
-            .setNeutralButton("Reset", null)
-            .setPositiveButton("Apply", null)
+            .setNegativeButton(ctx.getString(R.string.common_cancel), null)
+            .setNeutralButton(ctx.getString(R.string.common_reset), null)
+            .setPositiveButton(ctx.getString(R.string.common_apply), null)
             .create()
         dialog.setOnShowListener {
             dialog.getButton(android.app.Dialog.BUTTON_NEUTRAL).setOnClickListener {

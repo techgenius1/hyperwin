@@ -665,6 +665,19 @@ int setup_firstboot(void)
     run(L"powercfg /change hibernate-timeout-ac 0");
     run(L"powercfg /change hibernate-timeout-dc 0");
 
+    /* Storage tuning: avoid crosvm fsync stalls, deepen queue depth, cut NTFS metadata & boot I/O. */
+    run(L"fsutil behavior set disablelastaccess 1");
+    run(L"fsutil behavior set disable8dot3 1");
+    run(L"fsutil behavior set memoryusage 2");
+    run(L"fsutil behavior set disabledeletenotify 0");
+    reg_dword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\\PrefetchParameters", L"EnablePrefetcher", 0);
+    reg_dword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\\PrefetchParameters", L"EnableSuperfetch", 0);
+    reg_dword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\WMI\\Autologger\\ReadyBoot", L"Start", 0);
+    reg_dword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\viostor\\Parameters\\Device", L"NumberOfRequests", 254);
+    reg_dword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\viostor\\Parameters", L"IoTimeoutValue", 60);
+    reg_dword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\Disk", L"TimeOutValue", 60);
+    run(L"powershell -NoProfile -ExecutionPolicy Bypass -Command \"Get-ChildItem 'HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\SCSI' -ErrorAction SilentlyContinue | Get-ChildItem | ForEach-Object { $dp = Join-Path $_.PSPath 'Device Parameters\\Disk'; if (-not (Test-Path $dp)) { New-Item -Path $dp -Force | Out-Null }; Set-ItemProperty -Path $dp -Name 'UserWriteCacheSetting' -Type DWord -Value 1; Set-ItemProperty -Path $dp -Name 'CacheIsPowerProtected' -Type DWord -Value 1 }\"");
+
     /* Trust our certificate. */
     run(L"certutil -addstore -f Root " HWDIR L"\\hyperwin-ca.cer");
     run(L"certutil -addstore -f TrustedPublisher " HWDIR L"\\hyperwin-pkg.cer");

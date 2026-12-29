@@ -62,3 +62,10 @@ struct hw_capset
     unsigned int reserved;
     unsigned long long heap_bytes;
 };
+
+#define HW_UTIL_DMA_MAGIC 0x5554494Cu   /* "UTIL" */
+struct hw_util_dma_priv
+{
+    unsigned int magic;
+    unsigned int busy_us;
+};

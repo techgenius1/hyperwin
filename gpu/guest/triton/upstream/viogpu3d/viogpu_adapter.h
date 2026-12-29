@@ -362,6 +362,22 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     // preempt ack above.  Returns the fence id everything was synced to.
     UINT ResetFenceStateFromTimeout(void);
 
+    // ---- Node 1: lightweight GPU utilization telemetry engine -----------
+    // Non-paged state only: timers/DPCs complete at DISPATCH_LEVEL.
+    void UtilNodeInit(void);
+    void UtilNodeShutdown(void);
+    void SubmitUtilFence(UINT fenceId, UINT engineOrdinal, UINT busyUs);
+    void ReportUtilFenceCompleted(UINT fenceId, UINT engineOrdinal);
+    void ArmUtilTimer(ULONGLONG due100ns);
+    void UtilTimerRoutine(void);
+    static VOID NTAPI UtilExTimerCallback(_In_ PEX_TIMER Timer, _In_opt_ PVOID Context);
+    void PreemptUtilNode(UINT preemptFenceId, UINT engineOrdinal);
+    UINT ResetUtilNode(void);
+    UINT QueryUtilFence(void) const
+    {
+        return (UINT)InterlockedCompareExchange(const_cast<volatile LONG *>(&m_UtilCompletedFence), 0, 0);
+    }
+
     // ---- present-fence tokens (render -> flip ordering) ------------------
     //
     // Each VIOGPU_SUBMIT_PRESENT_FENCE escape gets a monotonic token.  The
@@ -873,4 +889,23 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     VOID DpcRoutine(_In_ PDXGKRNL_INTERFACE pDxgkInterface);
 
     UINT64 RequestParameter(ULONG parmeter);
+
+    static BOOLEAN UtilSyncRoutine(_In_ PVOID ctx_void);
+
+    struct UTIL_FENCE_ITEM
+    {
+        UINT FenceId;
+        UINT EngineOrdinal;
+        ULONGLONG Due100ns;
+    };
+    enum { VIOGPU_UTIL_RING = 64 };
+    KSPIN_LOCK m_UtilLock;
+    PEX_TIMER m_UtilExTimer = NULL;
+    UTIL_FENCE_ITEM m_UtilQueue[VIOGPU_UTIL_RING] = {};
+    UINT m_UtilHead = 0;
+    UINT m_UtilCount = 0;
+    ULONGLONG m_UtilBusyUntil100ns = 0;
+    volatile LONG m_UtilSubmittedFence = 0;
+    volatile LONG m_UtilCompletedFence = 0;
+    volatile LONG m_UtilTearingDown = 0;
 };

@@ -6,17 +6,44 @@ rem Windows setup demotes hwvsinput to demand start (StartOverride). That is fin
 if "%1"=="specialize" exit /b 0
 
 rem A boot cut short must not divert into the recovery environment, which this VM cannot run.
+bcdedit /set {bootmgr} timeout 0
+bcdedit /set {current} bootlog no
 bcdedit /set {current} recoveryenabled no
 bcdedit /set {current} bootstatuspolicy ignoreallfailures
 
 rem A VM has nothing to save by sleeping, and a blanked display looks like a dead desktop.
-powercfg /hibernate off
+powercfg /h off
+powercfg /setactive SCHEME_BALANCED
 powercfg /change monitor-timeout-ac 0
 powercfg /change monitor-timeout-dc 0
 powercfg /change standby-timeout-ac 0
 powercfg /change standby-timeout-dc 0
 powercfg /change hibernate-timeout-ac 0
 powercfg /change hibernate-timeout-dc 0
+
+rem Storage tuning: disable HDD-era boot/prefetch thrashing, reduce NTFS metadata writes, and enable
+rem power-protected write cache + deep queue on SCSI disks (avoids crosvm fsync stalls).
+fsutil behavior set disablelastaccess 1 >nul 2>&1
+fsutil behavior set disable8dot3 1 >nul 2>&1
+fsutil behavior set memoryusage 2 >nul 2>&1
+fsutil behavior set disabledeletenotify 0 >nul 2>&1
+reg add "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters" /v EnablePrefetcher /t REG_DWORD /d 0 /f >nul 2>&1
+reg add "HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters" /v EnableSuperfetch /t REG_DWORD /d 0 /f >nul 2>&1
+reg add "HKLM\SYSTEM\CurrentControlSet\Control\WMI\Autologger\ReadyBoot" /v Start /t REG_DWORD /d 0 /f >nul 2>&1
+reg add "HKLM\SYSTEM\CurrentControlSet\Services\viostor\Parameters\Device" /v NumberOfRequests /t REG_DWORD /d 254 /f >nul 2>&1
+reg add "HKLM\SYSTEM\CurrentControlSet\Services\viostor\Parameters\Device" /v QueueDepth /t REG_DWORD /d 254 /f >nul 2>&1
+reg add "HKLM\SYSTEM\CurrentControlSet\Services\viostor\Parameters\Device" /v MaximumSGList /t REG_DWORD /d 255 /f >nul 2>&1
+reg add "HKLM\SYSTEM\CurrentControlSet\Services\viostor\Parameters" /v IoTimeoutValue /t REG_DWORD /d 60 /f >nul 2>&1
+reg add "HKLM\SYSTEM\CurrentControlSet\Services\Disk" /v TimeOutValue /t REG_DWORD /d 60 /f >nul 2>&1
+reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Serialize" /v StartupDelayInMSec /t REG_DWORD /d 0 /f >nul 2>&1
+schtasks /Change /TN "\Microsoft\Windows\Defrag\ScheduledDefrag" /Disable >nul 2>&1
+sc config defragsvc start= disabled >nul 2>&1
+sc stop defragsvc >nul 2>&1
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Enum\SCSI' -ErrorAction SilentlyContinue | Get-ChildItem | ForEach-Object { $dp = Join-Path $_.PSPath 'Device Parameters\Disk'; if (-not (Test-Path $dp)) { New-Item -Path $dp -Force | Out-Null }; Set-ItemProperty -Path $dp -Name 'UserWriteCacheSetting' -Type DWord -Value 1; Set-ItemProperty -Path $dp -Name 'CacheIsPowerProtected' -Type DWord -Value 1 }" >nul 2>&1
+reg add "HKLM\SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters\Internet" /v EnableActiveProbing /t REG_DWORD /d 1 /f >nul 2>&1
+reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList\DefaultMediaCost" /v Default /t REG_DWORD /d 1 /f >nul 2>&1
+reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList\DefaultMediaCost" /v Ethernet /t REG_DWORD /d 1 /f >nul 2>&1
+reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList\DefaultMediaCost" /v WiFi /t REG_DWORD /d 1 /f >nul 2>&1
 
 rem Trust the HyperWin package certificate so its driver packages install without a prompt.
 certutil -addstore -f Root C:\HyperWin\hyperwin-ca.cer

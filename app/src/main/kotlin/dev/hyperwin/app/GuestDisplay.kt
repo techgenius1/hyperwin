@@ -240,7 +240,7 @@ class GuestDisplay(
                     hint?.close()
                     hint = null
                     synchronized(parkLock) {
-                        if (isCurrent(runGeneration, sharedWindow)) parkLock.wait(1000L)
+                        if (isCurrent(runGeneration, sharedWindow)) parkLock.wait(5000L)
                     }
                     nextFrame = System.nanoTime()
                     passes = 0
@@ -257,7 +257,7 @@ class GuestDisplay(
                 val began = System.nanoTime()
                 val presented = sharedWindow.withBuffer { WindowBridge.nativePresent(it) } ?: break
                 hint?.report(System.nanoTime() - began)
-                if (presented == 1 && ++draws == 2) onLive()
+                if (presented == 1 && ++draws == 1) onLive()
                 // One pass per screen refresh of the phone, less the time the pass took.
                 nextFrame = maxOf(nextFrame + (1_000_000_000L / refreshHz).toLong(), System.nanoTime() + 1_000_000L)
                 // Never negative: a late pass (the phone was busy) would make Thread.sleep throw.

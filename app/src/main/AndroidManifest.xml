@@ -31,6 +31,7 @@
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@style/Theme.HyperWin"
+        android:localeConfig="@xml/locales_config"
         android:appCategory="game">
         <!-- game-mode/README.md: the Game Dashboard's Performance and Battery modes. -->
         <meta-data android:name="android.game_mode_config" android:resource="@xml/game_mode_config" />

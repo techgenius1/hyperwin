@@ -49,7 +49,7 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
     private val prefs by lazy { getSharedPreferences("hyperwin", MODE_PRIVATE) }
     private val ui = Handler(Looper.getMainLooper())
     private var screen = Screen.HOME
-    private var status = "Ready to start."
+    private var status = ""
     private var replaceOldMachines = false
     private var keyboardHeight = 0
     private var starting = false
@@ -84,11 +84,11 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
     private val pickDxvk = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@registerForActivityResult
         Thread {
-            val (id, error) = runCatching { HwGpu.importDxvk(this, uri) }.getOrElse { null to (it.message ?: "Could not read that file.") }
+            val (id, error) = runCatching { HwGpu.importDxvk(this, uri) }.getOrElse { null to (it.message ?: getString(R.string.common_could_not_read_file)) }
             runOnUiThread {
                 if (id == null) {
-                    MaterialAlertDialogBuilder(this).setTitle("Not a DXVK for this app")
-                        .setMessage(error).setPositiveButton("OK", null).show()
+                    MaterialAlertDialogBuilder(this).setTitle(getString(R.string.dialog_dxvk_error_title))
+                        .setMessage(error).setPositiveButton(getString(R.string.common_ok), null).show()
                     return@runOnUiThread
                 }
                 HwGpu.useDxvk(this, id)
@@ -101,21 +101,21 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
     private val pickDriver = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@registerForActivityResult
         Thread {
-            var title = "No driver found"
-            var error: String? = "Choose a Vulkan driver or HyperWin layer: a .so, or a .zip that holds one."
+            var title = getString(R.string.dialog_driver_none_title)
+            var error: String? = getString(R.string.dialog_driver_none_msg)
             val ok = runCatching {
                 if (HwGpu.isLayerFile(this, uri)) {
-                    title = "Not a layer for this app"
+                    title = getString(R.string.dialog_layer_invalid_title)
                     val (id, why) = HwGpu.importLayer(this, uri)
                     error = why
                     id != null
                 } else {
                     HwGpu.importDriver(this, uri)?.also { HwGpu.useDriver(this, it) } != null
                 }
-            }.getOrElse { error = it.message ?: "Could not read that file."; false }
+            }.getOrElse { error = it.message ?: getString(R.string.common_could_not_read_file); false }
             runOnUiThread {
                 if (!ok) {
-                    MaterialAlertDialogBuilder(this).setTitle(title).setMessage(error).setPositiveButton("OK", null).show()
+                    MaterialAlertDialogBuilder(this).setTitle(title).setMessage(error).setPositiveButton(getString(R.string.common_ok), null).show()
                     return@runOnUiThread
                 }
                 HwGpu.restartGames()
@@ -153,8 +153,8 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
             val p = TouchControlsManager.importProfile(this, text)
             TouchControlsManager.setActiveProfileId(this, p.id)
             controls.profile = p
-            Toast.makeText(this, "Imported ${p.name}", Toast.LENGTH_SHORT).show()
-        } catch (e: Exception) { Toast.makeText(this, "Not a Winlator controls file", Toast.LENGTH_SHORT).show() }
+            Toast.makeText(this, getString(R.string.toast_imported_profile, p.name), Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) { Toast.makeText(this, getString(R.string.toast_not_icp_file), Toast.LENGTH_SHORT).show() }
     }
 
     private fun menu(anchor: View, vararg actions: Pair<String, () -> Unit>) {
@@ -169,9 +169,9 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
     private fun controlsMenu(anchor: View) {
         val shown = controls.visibility == View.VISIBLE && !controls.editMode
         menu(anchor,
-            (if (shown) "Hide touch controls" else "Show touch controls") to { toggleControls(false) },
-            "Edit touch controls" to { toggleControls(true) },
-            "Profiles…" to { pickProfile() })
+            getString(if (shown) R.string.controls_hide else R.string.controls_show) to { toggleControls(false) },
+            getString(R.string.controls_edit) to { toggleControls(true) },
+            getString(R.string.controls_profiles_menu) to { pickProfile() })
     }
 
     private fun pickProfile() {
@@ -181,8 +181,14 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
             TouchControlsManager.setActiveProfileId(this, p.id)
             controls.profile = p
         }
-        MaterialAlertDialogBuilder(this).setTitle("Controls profile")
-            .setItems((all.map { it.name } + listOf("New copy of current", "Rename current", "Copy current to clipboard", "Import from clipboard", "Import Winlator .icp file")).toTypedArray()) { _, i ->
+        MaterialAlertDialogBuilder(this).setTitle(getString(R.string.controls_profile_dialog_title))
+            .setItems((all.map { it.name } + listOf(
+                getString(R.string.controls_profile_duplicate),
+                getString(R.string.controls_profile_rename),
+                getString(R.string.controls_profile_copy),
+                getString(R.string.controls_profile_import_clipboard),
+                getString(R.string.controls_profile_import_icp),
+            )).toTypedArray()) { _, i ->
                 val cur = controls.profile ?: all.firstOrNull()
                 val cm = getSystemService(android.content.ClipboardManager::class.java)
                 if (i < all.size) apply(all[i])
@@ -190,25 +196,25 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
                     0 -> cur?.let { apply(TouchControlsManager.duplicateProfile(this, it)) }
                     1 -> cur?.let { p ->
                         val input = android.widget.EditText(this).apply { setText(p.name) }
-                        MaterialAlertDialogBuilder(this).setTitle("Rename").setView(input)
-                            .setPositiveButton("Save") { _, _ -> TouchControlsManager.renameProfile(this, p, input.text.toString()) }
-                            .setNegativeButton("Cancel", null).show()
+                        MaterialAlertDialogBuilder(this).setTitle(getString(R.string.controls_profile_rename_title)).setView(input)
+                            .setPositiveButton(getString(R.string.common_save)) { _, _ -> TouchControlsManager.renameProfile(this, p, input.text.toString()) }
+                            .setNegativeButton(getString(R.string.common_cancel), null).show()
                     }
                     2 -> cur?.let {
                         cm.setPrimaryClip(android.content.ClipData.newPlainText("controls", TouchControlsManager.exportProfileJson(it)))
-                        Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, getString(R.string.toast_copied), Toast.LENGTH_SHORT).show()
                     }
                     4 -> importIcp.launch("*/*")
                     else -> try {
                         apply(TouchControlsManager.importProfile(this, cm.primaryClip?.getItemAt(0)?.text.toString()))
-                    } catch (e: Exception) { Toast.makeText(this, "Clipboard has no controls profile", Toast.LENGTH_SHORT).show() }
+                    } catch (e: Exception) { Toast.makeText(this, getString(R.string.toast_clipboard_no_profile), Toast.LENGTH_SHORT).show() }
                 }
             }
-            .setNegativeButton("Delete current") { _, _ ->
+            .setNegativeButton(getString(R.string.controls_profile_delete_current)) { _, _ ->
                 controls.profile?.let { TouchControlsManager.deleteProfile(this, it.id) }
                 controls.profile = TouchControlsManager.listProfiles(this).firstOrNull()
             }
-            .setPositiveButton("Close", null).show()
+            .setPositiveButton(getString(R.string.common_close), null).show()
     }
 
     private val collapseToolbar = Runnable { showBar(false) }
@@ -239,9 +245,9 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
         // A fresh process holds no VM, so one still running from an earlier session cannot be resumed.
         if (AvfLaunch.machine == null && VmAccess.granted(this)) Thread { AvfLaunch.killStale(this) }.start()
 
+        status = getString(if (AvfLaunch.machine != null) R.string.status_windows_running else R.string.status_ready_to_start)
         guest = GuestView(this).apply {
-            contentDescription = "Windows display. Touch works as a touch screen, or as a trackpad in trackpad mode. " +
-                "A hardware keyboard and mouse also work."
+            contentDescription = getString(R.string.guest_display_desc)
             isFocusable = true
             isFocusableInTouchMode = true
             requestUnbufferedDispatch(InputDevice.SOURCE_ANY)
@@ -322,7 +328,7 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
             if (GameSettings.hot && screen == Screen.WINDOWS)
                 // With "Keep the phone cool" off nothing is limited: say only what is true.
                 android.widget.Toast.makeText(this,
-                    if (GameSettings.capped(this)) "Phone is hot, limiting to 60 fps" else "Phone is hot. Games may slow down.",
+                    getString(if (GameSettings.capped(this)) R.string.toast_hot_capped else R.string.toast_hot_uncapped),
                     android.widget.Toast.LENGTH_LONG).show()
         }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -371,7 +377,7 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
             val warm = getSystemService(android.os.PowerManager::class.java).currentThermalStatus >=
                 android.os.PowerManager.THERMAL_STATUS_LIGHT
             if (warm && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) CorePinReleaseActivity.start(this@MainActivity)
-            else root.postDelayed(this, 30_000)
+            else root.postDelayed(this, 15_000)
         }
     }
 
@@ -490,7 +496,7 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
 
     private fun buildToolbar() {
         handle = FrameLayout(this).apply {
-            contentDescription = "Show HyperWin controls"
+            contentDescription = getString(R.string.toolbar_handle_desc)
             isClickable = true
             isFocusable = true
             addView(View(this@MainActivity).apply {
@@ -648,8 +654,8 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
             prefs.edit().putBoolean(TRACKPAD, trackpad).apply()
             refreshMouseCards()
         }
-        touchCard = compactToggle("Touch", "Direct multi-touch", R.drawable.ic_drag) { setMouseMode(false) }
-        padCard = compactToggle("Trackpad", "Drag mouse cursor", R.drawable.ic_drag) { setMouseMode(true) }
+        touchCard = compactToggle(getString(R.string.toolbar_touch_title), getString(R.string.toolbar_touch_desc), R.drawable.ic_drag) { setMouseMode(false) }
+        padCard = compactToggle(getString(R.string.toolbar_trackpad_title), getString(R.string.toolbar_trackpad_desc), R.drawable.ic_drag) { setMouseMode(true) }
         refreshMouseCards()
         val mouseRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -657,21 +663,21 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
             addView(padCard.root, LinearLayout.LayoutParams(0, Ui.WRAP, 1f).apply { marginStart = dp(4) })
         }
         val inputPage = pageList(
-            actionCard("Android keyboard", "Show or hide your phone's on-screen keyboard.", R.drawable.ic_keyboard) { togglePhoneKeyboard() }.root,
-            actionCard("Windows keyboard", "Open Windows' built-in touch keyboard.", R.drawable.ic_keyboard) { showWindowsKeyboard() }.root,
+            actionCard(getString(R.string.toolbar_android_keyboard_title), getString(R.string.toolbar_android_keyboard_desc), R.drawable.ic_keyboard) { togglePhoneKeyboard() }.root,
+            actionCard(getString(R.string.toolbar_windows_keyboard_title), getString(R.string.toolbar_windows_keyboard_desc), R.drawable.ic_keyboard) { showWindowsKeyboard() }.root,
             mouseRow,
         )
 
         // ---- Page 1: Game ----
         fun toggleGameModeAction(closeWhenOn: Boolean) {
             if (!GuestAgent.connected) {
-                Toast.makeText(this@MainActivity, "Windows is still starting. Try again in a moment.", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@MainActivity, getString(R.string.toast_windows_starting), Toast.LENGTH_SHORT).show()
             } else {
                 val next = !GuestAgent.gameMode
                 GuestAgent.setGameMode(next)
                 Toast.makeText(
                     this@MainActivity,
-                    if (next) "Game Mode on — desktop shell paused" else "Game Mode off — restoring desktop",
+                    getString(if (next) R.string.toast_game_mode_on else R.string.toast_game_mode_off),
                     Toast.LENGTH_SHORT,
                 ).show()
                 if (next && closeWhenOn) showBar(false)
@@ -679,18 +685,18 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
         }
 
         val fpsCard = actionCard(
-            "FPS HUD",
-            "Show real game FPS and frame time in the top-left corner.",
+            getString(R.string.fps_hud_title),
+            getString(R.string.fps_hud_desc),
             R.drawable.ic_monitor,
             closeOnTap = false,
         ) {
             setFpsHud(!fpsHudOn)
         }
         fpsHudOn = prefs.getBoolean(FPS_HUD, false)
-        setCardActive(fpsCard, fpsHudOn, "ON")
+        setCardActive(fpsCard, fpsHudOn, getString(R.string.fps_hud_badge_on))
         fpsCard.root.setOnClickListener {
             setFpsHud(!fpsHudOn)
-            setCardActive(fpsCard, fpsHudOn, "ON")
+            setCardActive(fpsCard, fpsHudOn, getString(R.string.fps_hud_badge_on))
         }
 
         // Expandable On-screen controls parent container (slides out options below it).
@@ -718,9 +724,9 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
         lateinit var showHideCtrlBtn: com.google.android.material.button.MaterialButton
         fun refreshControlsSub() {
             val shown = controls.visibility == View.VISIBLE && !controls.editMode
-            showHideCtrlBtn.text = if (shown) "Hide touch controls" else "Show touch controls"
+            showHideCtrlBtn.text = getString(if (shown) R.string.controls_hide else R.string.controls_show)
         }
-        showHideCtrlBtn = subOption("Show touch controls") {
+        showHideCtrlBtn = subOption(getString(R.string.controls_show)) {
             toggleControls(false)
             refreshControlsSub()
             showBar(false)
@@ -733,11 +739,11 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
             addView(View(this@MainActivity).apply { setBackgroundColor(dividerColor) },
                 LinearLayout.LayoutParams(Ui.MATCH, dp(1)).apply { bottomMargin = dp(8) })
             addView(showHideCtrlBtn, LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP))
-            addView(subOption("Edit touch controls") {
+            addView(subOption(getString(R.string.controls_edit)) {
                 showBar(false)
                 toggleControls(true)
             }, LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP).apply { topMargin = dp(4) })
-            addView(subOption("Profiles…") {
+            addView(subOption(getString(R.string.controls_profiles_menu)) {
                 showBar(false)
                 pickProfile()
             }, LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP).apply { topMargin = dp(4) })
@@ -754,10 +760,10 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
             }, LinearLayout.LayoutParams(dp(22), dp(22)).apply { marginEnd = dp(12) })
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
-                addView(Ui.text(this@MainActivity, M.attr.textAppearanceTitleSmall, M.attr.colorOnSurface, "On-screen controls").apply {
+                addView(Ui.text(this@MainActivity, M.attr.textAppearanceTitleSmall, M.attr.colorOnSurface, getString(R.string.controls_title)).apply {
                     setTextColor(normalFg)
                 })
-                addView(Ui.text(this@MainActivity, M.attr.textAppearanceBodySmall, M.attr.colorOnSurfaceVariant, "Show, hide, edit, or switch gamepad profiles.").apply {
+                addView(Ui.text(this@MainActivity, M.attr.textAppearanceBodySmall, M.attr.colorOnSurfaceVariant, getString(R.string.controls_desc)).apply {
                     setTextColor(subFg)
                 }, LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP).apply { topMargin = dp(2) })
             }, LinearLayout.LayoutParams(0, Ui.WRAP, 1f))
@@ -777,7 +783,7 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
         val gamePage = pageList(
             controlsContainer,
             fpsCard.root,
-            actionCard("Reset graphics driver", "Send Win + Ctrl + Shift + B if the display freezes.", R.drawable.ic_monitor) {
+            actionCard(getString(R.string.shortcut_reset_gpu_title), getString(R.string.shortcut_reset_gpu_desc), R.drawable.ic_monitor) {
                 AvfLaunch.shortcut(KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_B)
             }.root,
         )
@@ -797,28 +803,28 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
 
         // ---- Page 2: System ----
         val systemPage = pageList(
-            actionCard("Task Manager", "Open Windows Task Manager (Ctrl + Shift + Esc).", R.drawable.ic_shortcuts) {
+            actionCard(getString(R.string.shortcut_task_mgr_title), getString(R.string.shortcut_task_mgr_desc), R.drawable.ic_shortcuts) {
                 AvfLaunch.shortcut(KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_ESCAPE)
             }.root,
-            actionCard("Switch window", "Cycle between open Windows apps (Alt + Tab).", R.drawable.ic_shortcuts) {
+            actionCard(getString(R.string.shortcut_switch_win_title), getString(R.string.shortcut_switch_win_desc), R.drawable.ic_shortcuts) {
                 AvfLaunch.shortcut(KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_TAB)
             }.root,
-            actionCard("Close window", "Close the active Windows app (Alt + F4).", R.drawable.ic_shortcuts) {
+            actionCard(getString(R.string.shortcut_close_win_title), getString(R.string.shortcut_close_win_desc), R.drawable.ic_shortcuts) {
                 AvfLaunch.shortcut(KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_F4)
             }.root,
-            actionCard("Escape", "Press Esc: back out of menus and dialogs.", R.drawable.ic_shortcuts) {
+            actionCard(getString(R.string.shortcut_escape_title), getString(R.string.shortcut_escape_desc), R.drawable.ic_shortcuts) {
                 AvfLaunch.shortcut(KeyEvent.KEYCODE_ESCAPE)
             }.root,
-            actionCard("Full screen", "Press F11: switch the app in and out of full screen.", R.drawable.ic_shortcuts) {
+            actionCard(getString(R.string.shortcut_fullscreen_title), getString(R.string.shortcut_fullscreen_desc), R.drawable.ic_shortcuts) {
                 AvfLaunch.shortcut(KeyEvent.KEYCODE_F11)
             }.root,
         )
 
         data class ModalPage(val title: String, val icon: Int, val view: View)
         val pages = listOf(
-            ModalPage("Input", R.drawable.ic_keyboard, inputPage),
-            ModalPage("Game", R.drawable.ic_bolt, gamePage),
-            ModalPage("System", R.drawable.ic_shortcuts, systemPage),
+            ModalPage(getString(R.string.toolbar_tab_input), R.drawable.ic_keyboard, inputPage),
+            ModalPage(getString(R.string.toolbar_tab_game), R.drawable.ic_bolt, gamePage),
+            ModalPage(getString(R.string.toolbar_tab_system), R.drawable.ic_shortcuts, systemPage),
         )
 
         val pageTitle = Ui.text(this, M.attr.textAppearanceTitleMedium, M.attr.colorOnSurface, pages[0].title).apply {
@@ -880,31 +886,31 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
                 setOnClickListener { onClick() }
             }
 
-        val barGmBtn = bottomBarButton("Game Mode", R.drawable.ic_bolt, "Toggle Game Mode") {
+        val barGmBtn = bottomBarButton(getString(R.string.bar_game_mode), R.drawable.ic_bolt, getString(R.string.bar_game_mode_desc)) {
             toggleGameModeAction(closeWhenOn = true)
         }
-        val barRestartBtn = bottomBarButton("Restart", R.drawable.ic_power, "Restart Windows") {
+        val barRestartBtn = bottomBarButton(getString(R.string.common_restart), R.drawable.ic_power, getString(R.string.bar_restart_desc)) {
             if (!GuestAgent.connected) {
-                Toast.makeText(this@MainActivity, "Windows is still starting. Try again in a moment.", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@MainActivity, getString(R.string.toast_windows_starting), Toast.LENGTH_SHORT).show()
             } else {
                 MaterialAlertDialogBuilder(this@MainActivity)
-                    .setTitle("Restart Windows?")
-                    .setMessage("Unsaved work in Windows will be lost.")
-                    .setNegativeButton("Cancel", null)
-                    .setPositiveButton("Restart") { _, _ ->
+                    .setTitle(getString(R.string.dialog_restart_title))
+                    .setMessage(getString(R.string.dialog_restart_message))
+                    .setNegativeButton(getString(R.string.common_cancel), null)
+                    .setPositiveButton(getString(R.string.common_restart)) { _, _ ->
                         showBar(false)
                         GuestAgent.exec("shutdown /r /t 0")
                     }
                     .show()
             }
         }
-        val barSettingsBtn = bottomBarButton("Settings", R.drawable.ic_settings, "Open HyperWin Settings") {
+        val barSettingsBtn = bottomBarButton(getString(R.string.common_settings), R.drawable.ic_settings, getString(R.string.bar_settings_desc)) {
             showBar(false)
             show(Screen.HOME)
         }
 
         fun syncGameModeUi(on: Boolean) {
-            barGmBtn.text = if (on) "✓ Game Mode" else "Game Mode"
+            barGmBtn.text = getString(if (on) R.string.bar_game_mode_active else R.string.bar_game_mode)
             barGmBtn.backgroundTintList = android.content.res.ColorStateList.valueOf(if (on) activeBg else rowBg)
             val fg = if (on) activeFg else normalFg
             barGmBtn.setTextColor(fg)
@@ -913,7 +919,7 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
         syncGameModeUi(GuestAgent.gameMode)
         GuestAgent.onGameModeChanged = { on -> ui.post { syncGameModeUi(on) } }
         GuestAgent.onGameModeRejected = {
-            ui.post { Toast.makeText(this@MainActivity, "Focus a game or app first to use Game Mode", Toast.LENGTH_SHORT).show() }
+            ui.post { Toast.makeText(this@MainActivity, getString(R.string.toast_game_mode_focus_required), Toast.LENGTH_SHORT).show() }
         }
 
         val sidebar = LinearLayout(this).apply {
@@ -939,7 +945,7 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(16), dp(8), dp(6), dp(6))
             addView(pageTitle, LinearLayout.LayoutParams(0, Ui.WRAP, 1f))
-            addView(Ui.iconButton(this@MainActivity, R.drawable.ic_close, "Close menu") { showBar(false) }.apply {
+            addView(Ui.iconButton(this@MainActivity, R.drawable.ic_close, getString(R.string.toolbar_close_desc)) { showBar(false) }.apply {
                 iconTint = android.content.res.ColorStateList.valueOf(normalFg)
             })
         }
@@ -1110,7 +1116,7 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
             val apiTag = when (api) {
                 9 -> "D3D9"
                 11 -> "D3D11"
-                else -> "Desktop"
+                else -> getString(R.string.fps_hud_api_desktop)
             }
             val fpsLine = if (count != null && lastGamePresents >= 0 && lastFpsSampleNs > 0) {
                 val dtSec = (now - lastFpsSampleNs) / 1e9
@@ -1137,7 +1143,7 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
                 if (gpuDriver.isNotEmpty()) append(gpuDriver)
                 if (GuestAgent.gameMode) {
                     if (isNotEmpty()) append(" · ")
-                    append("Game Mode")
+                    append(getString(R.string.fps_hud_game_mode))
                 }
             }
             fpsHud.text = buildString {
@@ -1227,7 +1233,7 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
         // Windows' touch keyboard, docked along the bottom. Older agents can only open the classic one.
         if (GuestAgent.connected && GuestAgent.agentVersion >= 4) GuestAgent.exec("C:\\HyperWin\\hwagent.exe keyboard", hidden = true)
         else if (GuestAgent.connected) GuestAgent.exec("explorer.exe C:\\Windows\\System32\\osk.exe", desktop = true)
-        else Toast.makeText(this, "Windows is still starting. Try again in a moment.", Toast.LENGTH_SHORT).show()
+        else Toast.makeText(this, getString(R.string.toast_windows_starting), Toast.LENGTH_SHORT).show()
     }
 
     // ---- setup ----
@@ -1252,7 +1258,7 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
                     Log.i("HyperWinPrep", "$percent% $message")
                     runOnUiThread { setup?.showProgress(percent, message) }
                 }
-            }.getOrElse { it.message ?: "Windows could not be set up." }
+            }.getOrElse { it.message ?: getString(R.string.error_prep_failed) }
             Log.i("HyperWinPrep", report)
             runOnUiThread {
                 if (isFinishing) return@runOnUiThread
@@ -1279,7 +1285,7 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
         if (!VmAccess.granted(this)) { VmAccess.ensure(this) { startWindows(restart, attempt) }; return }
         starting = true
         show(Screen.WINDOWS)
-        bootingText.text = if (restart) "Windows is restarting" else "Starting Windows"
+        bootingText.text = getString(if (restart) R.string.booting_restarting else R.string.booting_starting)
         booting.visibility = View.VISIBLE
         ui.removeCallbacks(hideBooting)
         ui.postDelayed(hideBooting, 60_000)
@@ -1291,7 +1297,7 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
                     onVmStarted = {
                         DisplayWatchdog.vmStarted(); guestDisplay.vmStarted(AvfLaunch.sharedWindow); root.post(followSize)
                         root.removeCallbacks(freeHotCores)
-                        root.postDelayed(freeHotCores, 30_000)   // by then crosvm has pinned its processor threads
+                        root.postDelayed(freeHotCores, 15_000)   // by then crosvm has pinned its processor threads
                     },
                     onVmStopped = {
                         guestDisplay.vmStopped()
@@ -1301,9 +1307,9 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
                             if (AvfLaunch.lastStopWasReboot) {
                                 startWindows(restart = true)
                             } else {
-                                status = "Windows is off."
+                                status = getString(R.string.status_windows_off)
                                 booting.visibility = View.GONE
-                                show(Screen.HOME)
+                                finishAndRemoveTask()
                             }
                         }
                     },
@@ -1318,16 +1324,16 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
                 if (root is ReflectiveOperationException || root is SecurityException || root is UnsupportedOperationException) {
                     retryable = false
                 }
-                t.message ?: "Windows could not start."
+                t.message ?: getString(R.string.error_start_failed)
             }
             runOnUiThread {
                 if (isFinishing) return@runOnUiThread
                 starting = false
                 if (report == AvfLaunch.BUSY) {
                     // Another screen of this app is starting it already; show that one's Windows.
-                    status = "Windows is running."
+                    status = getString(R.string.status_windows_running)
                 } else if (report.startsWith("VM running;")) {
-                    status = "Windows is running."
+                    status = getString(R.string.status_windows_running)
                 } else if (report.startsWith("stopped") && AvfLaunch.lastStopWasReboot) {
                     startWindows(restart = true)
                 } else if (retryable && attempt < 4) {
@@ -1337,7 +1343,7 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
                     startWindows(restart, attempt + 1)
                 } else {
                     synchronized(console) { console.append("\n").append(report) }
-                    status = "Windows could not start. The log under Advanced has the details."
+                    status = getString(R.string.status_windows_start_failed)
                     booting.visibility = View.GONE
                     show(Screen.HOME)
                 }
@@ -1363,7 +1369,7 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
                     if (AvfLaunch.lastStopWasReboot) {
                         startWindows(restart = true)
                     } else {
-                        status = "Windows is off."
+                        status = getString(R.string.status_windows_off)
                         booting.visibility = View.GONE
                         show(Screen.HOME)
                     }
@@ -1397,15 +1403,15 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
     override fun shutDown() {
         if (!GuestAgent.connected) {
             MaterialAlertDialogBuilder(this)
-                .setTitle("Windows is not answering yet")
-                .setMessage("It may still be starting. You can wait, or force it off. Forcing loses anything not saved.")
-                .setNegativeButton("Wait", null)
-                .setPositiveButton("Force stop") { _, _ -> forceStop() }
+                .setTitle(getString(R.string.dialog_shutdown_not_answering_title))
+                .setMessage(getString(R.string.dialog_shutdown_not_answering_msg))
+                .setNegativeButton(getString(R.string.dialog_shutdown_wait), null)
+                .setPositiveButton(getString(R.string.dialog_force_stop_btn)) { _, _ -> forceStop() }
                 .show()
             return
         }
         GuestAgent.exec("shutdown /s /t 0")
-        status = "Windows is shutting down."
+        status = getString(R.string.status_windows_shutting_down)
         home.setStatus(status)
     }
 
@@ -1413,7 +1419,7 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
         Thread {
             AvfLaunch.stopWindows { guestDisplay.vmStopped() }
             runOnUiThread {
-                status = "Windows is off."
+                status = getString(R.string.status_windows_off)
                 booting.visibility = View.GONE
                 show(Screen.HOME)
             }
@@ -1421,9 +1427,9 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
     }
 
     override fun showLogs() {
-        val text = synchronized(console) { console.toString() }.ifBlank { "Nothing yet. The log fills when Windows starts." }
+        val text = synchronized(console) { console.toString() }.ifBlank { getString(R.string.logs_empty) }
         MaterialAlertDialogBuilder(this)
-            .setTitle("Logs")
+            .setTitle(getString(R.string.logs_title))
             .setView(ScrollView(this).apply {
                 addView(TextView(this@MainActivity).apply {
                     this.text = text
@@ -1433,10 +1439,10 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
                     setPadding(dp(24), dp(8), dp(24), dp(8))
                 })
             })
-            .setNeutralButton("Copy") { _, _ ->
-                getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("HyperWin log", text))
+            .setNeutralButton(getString(R.string.common_copy)) { _, _ ->
+                getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(getString(R.string.logs_clip_label), text))
             }
-            .setPositiveButton("Close", null)
+            .setPositiveButton(getString(R.string.common_close), null)
             .show()
     }
 
@@ -1451,10 +1457,10 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
         if (isFinishing || isDestroyed || guestPatchDialog?.isShowing == true) return
         GuestAgent.clearRebootNeeded()
         guestPatchDialog = MaterialAlertDialogBuilder(this)
-            .setTitle("Windows drivers updated")
-            .setMessage("Restart Windows for the new drivers to take effect.")
-            .setNegativeButton("Later", null)
-            .setPositiveButton("Restart now") { _, _ -> GuestAgent.exec("shutdown /r /t 0") }
+            .setTitle(getString(R.string.dialog_drivers_updated_title))
+            .setMessage(getString(R.string.dialog_drivers_updated_msg))
+            .setNegativeButton(getString(R.string.dialog_later), null)
+            .setPositiveButton(getString(R.string.dialog_restart_now)) { _, _ -> GuestAgent.exec("shutdown /r /t 0") }
             .show()
     }
 
@@ -1462,17 +1468,17 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
         val m = preparedMachine() ?: return
         if (AvfLaunch.machine != null) {
             MaterialAlertDialogBuilder(this)
-                .setTitle("Shut down Windows first")
-                .setMessage("The repair copies files into Windows while it is off.")
-                .setPositiveButton("OK", null)
+                .setTitle(getString(R.string.dialog_shut_down_first_title))
+                .setMessage(getString(R.string.dialog_shut_down_first_msg))
+                .setPositiveButton(getString(R.string.common_ok), null)
                 .show()
             return
         }
         MaterialAlertDialogBuilder(this)
-            .setTitle("Repair HyperWin drivers?")
-            .setMessage("HyperWin copies its drivers and tools into Windows while it is off. Use this when Windows does not start or its drivers are broken. Updates otherwise install by themselves when Windows starts.")
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Repair") { _, _ -> runOfflinePatch(m) }
+            .setTitle(getString(R.string.dialog_repair_confirm_title))
+            .setMessage(getString(R.string.dialog_repair_confirm_msg))
+            .setNegativeButton(getString(R.string.common_cancel), null)
+            .setPositiveButton(getString(R.string.dialog_repair_btn)) { _, _ -> runOfflinePatch(m) }
             .show()
     }
 
@@ -1480,8 +1486,8 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
         if (offlinePatchRunning) return
         offlinePatchRunning = true
         val progress = MaterialAlertDialogBuilder(this)
-            .setTitle("Repairing HyperWin drivers")
-            .setMessage("Preparing update files…")
+            .setTitle(getString(R.string.dialog_repairing_title))
+            .setMessage(getString(R.string.prep_preparing_updates))
             .setCancelable(false)
             .show()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -1494,15 +1500,15 @@ class MainActivity : AppCompatActivity(), HomeScreen.Actions {
                         }
                     }
                 }
-            }.getOrElse { it.message ?: "Something went wrong." }
+            }.getOrElse { it.message ?: getString(R.string.common_something_went_wrong) }
             runOnUiThread {
                 offlinePatchRunning = false
                 runCatching { progress.dismiss() }
                 if (AvfLaunch.machine == null) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 if (screen == Screen.HOME) home.refresh(AvfLaunch.machine != null, status)
-                if (report == "ok") Toast.makeText(this, "HyperWin drivers are repaired. They install when Windows starts.", Toast.LENGTH_LONG).show()
-                else MaterialAlertDialogBuilder(this).setTitle("The repair did not finish").setMessage(report).setPositiveButton("OK", null).show()
+                if (report == "ok") Toast.makeText(this, getString(R.string.toast_repair_done), Toast.LENGTH_LONG).show()
+                else MaterialAlertDialogBuilder(this).setTitle(getString(R.string.dialog_repair_failed_title)).setMessage(report).setPositiveButton(getString(R.string.common_ok), null).show()
             }
         }.start()
     }

@@ -3,6 +3,9 @@ package dev.hyperwin.app
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.wifi.WifiManager
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructPollfd
 import android.util.Log
 import java.io.InputStream
 import java.net.DatagramPacket
@@ -14,6 +17,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -35,7 +39,8 @@ class GuestNet(private val ctx: Context, private val lan: Boolean, private val t
     val lanActive: Boolean
     private val hostIp = addr(10, 0, 2, 2)
     private val dnsIp = addr(10, 0, 2, 3)
-    private val realDns: InetAddress
+    @Volatile private var cachedDns: InetAddress = InetAddress.getByName("8.8.8.8")
+    @Volatile private var cachedDnsAt = 0L
     private val tcp = ConcurrentHashMap<Long, Tcp>()
     private val udp = ConcurrentHashMap<Int, Udp>()
     private val listeners = ConcurrentHashMap<Int, ServerSocket>()
@@ -48,7 +53,7 @@ class GuestNet(private val ctx: Context, private val lan: Boolean, private val t
         val link = cm.getLinkProperties(cm.activeNetwork)
         val wifi = if (lan) link?.linkAddresses?.firstOrNull { it.address is Inet4Address && !it.address.isLoopbackAddress } else null
         val route = link?.routes?.firstOrNull { it.isDefaultRoute && it.gateway is Inet4Address }?.gateway as? Inet4Address
-        realDns = link?.dnsServers?.firstOrNull { it is Inet4Address } ?: InetAddress.getByName("8.8.8.8")
+        currentDns()
         if (wifi != null && route != null) {
             guestIp = wifi.address as Inet4Address
             prefix = wifi.prefixLength
@@ -97,9 +102,70 @@ class GuestNet(private val ctx: Context, private val lan: Boolean, private val t
         }
     }
 
+    private fun currentDns(): InetAddress {
+        val now = System.nanoTime()
+        if (now - cachedDnsAt < 5_000_000_000L && cachedDnsAt != 0L) return cachedDns
+        val dns = runCatching {
+            val cm = ctx.getSystemService(ConnectivityManager::class.java)
+            cm.getLinkProperties(cm.activeNetwork)?.dnsServers?.firstOrNull { it is Inet4Address }
+        }.getOrNull() ?: InetAddress.getByName("8.8.8.8")
+        cachedDns = dns
+        cachedDnsAt = now
+        return dns
+    }
+
+    private fun icmpSocketPing(dst: Inet4Address): Boolean? {
+        val fd = try {
+            Os.socket(OsConstants.AF_INET, OsConstants.SOCK_DGRAM, OsConstants.IPPROTO_ICMP)
+        } catch (_: Throwable) {
+            return null
+        }
+        return try {
+            val req = byteArrayOf(8, 0, 0, 0, 0, 1, 0, 1)
+            put16(req, 2, checksum(req, 0, req.size, 0))
+            Os.sendto(fd, req, 0, req.size, 0, dst, 0)
+            val pfd = StructPollfd().apply {
+                this.fd = fd
+                this.events = OsConstants.POLLIN.toShort()
+            }
+            if (Os.poll(arrayOf(pfd), 1500) > 0 && (pfd.revents.toInt() and OsConstants.POLLIN) != 0) {
+                val rsp = ByteArray(128)
+                val n = Os.recvfrom(fd, rsp, 0, rsp.size, 0, null)
+                n >= 8 && rsp[0].toInt() == 0
+            } else {
+                false
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { Os.close(fd) }
+        }
+    }
+
+    private fun isHostReachable(dst: Inet4Address): Boolean {
+        val sockResult = icmpSocketPing(dst)
+        if (sockResult == true) return true
+        if (sockResult == null) {
+            val binOk = runCatching {
+                val proc = ProcessBuilder("/system/bin/ping", "-c", "1", "-W", "2", dst.hostAddress).start()
+                try {
+                    if (proc.waitFor(2500, TimeUnit.MILLISECONDS)) proc.exitValue() == 0
+                    else { proc.destroyForcibly(); false }
+                } finally {
+                    runCatching { proc.destroy() }
+                }
+            }.getOrDefault(false)
+            if (binOk) return true
+        }
+        for (port in intArrayOf(443, 53, 80)) {
+            if (runCatching { Socket().use { it.connect(InetSocketAddress(dst, port), 1000) } }.isSuccess) return true
+        }
+        return false
+    }
+
     private fun ping(p: ByteArray, ihl: Int, dst: Inet4Address) {
         Thread {
-            if (dst != hostIp && dst != dnsIp && !runCatching { dst.isReachable(2000) }.getOrDefault(false)) return@Thread
+            if (dst != hostIp && dst != dnsIp && !isHostReachable(dst)) return@Thread
             val out = p.copyOf()
             System.arraycopy(p, 16, out, 12, 4)
             System.arraycopy(p, 12, out, 16, 4)
@@ -138,7 +204,7 @@ class GuestNet(private val ctx: Context, private val lan: Boolean, private val t
 
     // ---- UDP ----
 
-    private inner class Udp(val guestPort: Int, val pinned: Boolean) {
+    private inner class Udp(val guestPort: Int, val pinned: Boolean, @Volatile var spoofDns: Boolean = false) {
         val socket: DatagramSocket = DatagramSocket(null).apply {
             reuseAddress = true
             // LAN mode keeps the guest's port so replies and broadcasts addressed to it arrive here.
@@ -154,7 +220,7 @@ class GuestNet(private val ctx: Context, private val lan: Boolean, private val t
                 while (!socket.isClosed) {
                     try { socket.receive(dp) } catch (e: Exception) { break }
                     lastUse = System.nanoTime()
-                    val from = if (dp.address == realDns && dp.port == 53) dnsIp else dp.address
+                    val from = if ((spoofDns || dp.address == cachedDns) && dp.port == 53) dnsIp else dp.address
                     if (from !is Inet4Address || (from == guestIp && dp.port == guestPort)) continue   // our own broadcast
                     if (dp.length + 28 > MTU) continue
                     val p = ipHeader(17, from, 8 + dp.length)
@@ -181,12 +247,13 @@ class GuestNet(private val ctx: Context, private val lan: Boolean, private val t
         if (n < 0) return
         if (dst == hostIp) return
         val target: InetAddress = when {
-            dst == dnsIp -> realDns
+            dst == dnsIp -> currentDns()
             dst == broadcast || dst == LIMITED_BROADCAST -> if (lanActive) broadcast else return
             dst.isMulticastAddress -> return
             else -> dst
         }
         val flow = udp[sport] ?: runCatching { Udp(sport, false) }.getOrNull()?.also { udp[sport] = it } ?: return
+        if (dst == dnsIp && dport == 53) flow.spoofDns = true
         flow.lastUse = System.nanoTime()
         runCatching { flow.socket.send(DatagramPacket(p, ihl + 8, n, target, dport)) }
     }
@@ -211,6 +278,9 @@ class GuestNet(private val ctx: Context, private val lan: Boolean, private val t
         var sndNxt = (System.nanoTime() / 1000).toInt()
         var sndUna = sndNxt
         var guestWnd = 65535
+        var guestWscale = 0
+        var useWscale = false
+        var dupAcks = 0
         var mss = MTU - 40
         var guestFin = false
         var ourFin = false
@@ -219,11 +289,14 @@ class GuestNet(private val ctx: Context, private val lan: Boolean, private val t
         val toRemote = LinkedBlockingQueue<ByteArray>()
         val queued = AtomicInteger(0)
 
-        fun window() = (65535 - queued.get()).coerceIn(0, 65535)
+        fun window(): Int {
+            val avail = (MAX_OUR_WND - queued.get()).coerceIn(0, MAX_OUR_WND)
+            return if (useWscale) (avail ushr OUR_WSCALE).coerceIn(0, 65535) else avail.coerceIn(0, 65535)
+        }
 
         /** Call with [lock] held. */
         fun segment(flags: Int, data: ByteArray? = null, len: Int = 0, synMss: Boolean = false) {
-            val opt = if (synMss) 4 else 0
+            val opt = if (synMss) (if (useWscale) 8 else 4) else 0
             val p = ipHeader(6, remote, 20 + opt + len)
             put16(p, 20, remotePort)
             put16(p, 22, guestPort)
@@ -231,8 +304,17 @@ class GuestNet(private val ctx: Context, private val lan: Boolean, private val t
             put32(p, 28, if (flags and ACK != 0) rcvNxt else 0)
             p[32] = (((20 + opt) / 4) shl 4).toByte()
             p[33] = flags.toByte()
-            put16(p, 34, window())
-            if (synMss) { p[40] = 2; p[41] = 4; put16(p, 42, MTU - 40) }
+            // SYN/SYN-ACK windows are unscaled per RFC 1323.
+            put16(p, 34, if (flags and SYN != 0) 65535 else window())
+            if (synMss) {
+                p[40] = 2; p[41] = 4; put16(p, 42, MTU - 40)
+                if (useWscale) {
+                    p[44] = 1   // NOP
+                    p[45] = 3   // Window Scale option
+                    p[46] = 3
+                    p[47] = OUR_WSCALE.toByte()
+                }
+            }
             if (len > 0) System.arraycopy(data!!, 0, p, 40 + opt, len)
             l4Checksum(p, 6)
             val consumed = len + (if (flags and (SYN or FIN) != 0) 1 else 0)
@@ -272,9 +354,12 @@ class GuestNet(private val ctx: Context, private val lan: Boolean, private val t
                         if (chunk === CLOSE) break
                         if (chunk === EOF) { s.shutdownOutput(); continue }
                         out.write(chunk)
-                        val before = window()
+                        val before = queued.get()
                         queued.addAndGet(-chunk.size)
-                        if (before < mss) synchronized(lock) { if (!dead) segment(ACK) }   // reopen the window
+                        val maxBuf = if (useWscale) MAX_OUR_WND else 65535
+                        if (maxBuf - before < mss * 2) {
+                            synchronized(lock) { if (!dead) segment(ACK) }   // reopen the window
+                        }
                     }
                 } catch (e: Exception) {
                     abort(true)
@@ -283,7 +368,7 @@ class GuestNet(private val ctx: Context, private val lan: Boolean, private val t
         }
 
         private fun pumpFromRemote(input: InputStream) {
-            val buf = ByteArray(mss.coerceAtMost(32768))
+            val buf = ByteArray(mss.coerceAtLeast(536))
             try {
                 while (true) {
                     var room: Int
@@ -291,11 +376,25 @@ class GuestNet(private val ctx: Context, private val lan: Boolean, private val t
                         while (true) {
                             if (dead) return
                             room = guestWnd - (sndNxt - sndUna)
-                            if (room > 0) break
-                            lock.wait(500)
+                            // Avoid Silly Window Syndrome: wait briefly for window to reopen to at least 1 MSS
+                            // while unacked data is still in flight.
+                            if (room >= mss || (room > 0 && (sndNxt == sndUna || room >= (guestWnd ushr 1)))) break
+                            lock.wait(if (room > 0) 20L else 200L)
                         }
                     }
-                    val n = input.read(buf, 0, minOf(buf.size, room))
+                    val want = minOf(buf.size, room)
+                    var n = input.read(buf, 0, want)
+                    if (n > 0) {
+                        // Coalesce immediately available bytes from the kernel socket buffer into a full MSS segment.
+                        while (n < want) {
+                            val avail = runCatching { input.available() }.getOrDefault(0)
+                            if (avail <= 0) break
+                            val m = input.read(buf, n, minOf(want - n, avail))
+                            if (m <= 0) break
+                            n += m
+                        }
+                    }
+                    val more = n > 0 && runCatching { input.available() }.getOrDefault(0) > 0
                     synchronized(lock) {
                         if (dead) return
                         if (n < 0) {
@@ -304,7 +403,7 @@ class GuestNet(private val ctx: Context, private val lan: Boolean, private val t
                             finishIfDone()
                             return
                         }
-                        segment(PSH or ACK, buf, n)
+                        segment(if (more) ACK else (PSH or ACK), buf, n)
                     }
                 }
             } catch (e: Exception) {
@@ -326,6 +425,9 @@ class GuestNet(private val ctx: Context, private val lan: Boolean, private val t
                     if (inbound && flags and ACK != 0 && !established) {      // guest accepted our SYN
                         rcvNxt = seq + 1
                         mss = minOf(mss, synMss(p, off, hdr))
+                        val ws = synWscale(p, off, hdr)
+                        if (ws >= 0) { useWscale = true; guestWscale = ws } else { useWscale = false; guestWscale = 0 }
+                        guestWnd = u16(p, off + 14)
                         acked(ack)
                         established = true
                         segment(ACK)
@@ -336,13 +438,14 @@ class GuestNet(private val ctx: Context, private val lan: Boolean, private val t
                     return
                 }
                 if (!established) return
-                guestWnd = u16(p, off + 14)
+                guestWnd = u16(p, off + 14) shl guestWscale
                 if (flags and ACK != 0) acked(ack)
                 var skip = rcvNxt - seq
                 if (len > 0 || flags and FIN != 0) {
                     if (skip < 0 || skip > len) { segment(ACK); return }     // gap or stale: say what we expect
                     if (len - skip > 0 && !guestFin) {
-                        val take = minOf(len - skip, window())
+                        val maxBuf = if (useWscale) MAX_OUR_WND else 65535
+                        val take = minOf(len - skip, (maxBuf - queued.get()).coerceAtLeast(0))
                         if (take > 0) {
                             toRemote.offer(p.copyOfRange(off + hdr + skip, off + hdr + skip + take))
                             queued.addAndGet(take)
@@ -365,11 +468,18 @@ class GuestNet(private val ctx: Context, private val lan: Boolean, private val t
         private fun acked(ack: Int) {
             if (ack - sndUna > 0 && ack - sndNxt <= 0) {
                 sndUna = ack
+                dupAcks = 0
                 lastProgress = System.nanoTime()
                 while (unacked.isNotEmpty()) {
                     val (seq, pkt) = unacked.first()
                     val end = seq + tcpLength(pkt)
                     if (end - ack <= 0) unacked.removeFirst() else break
+                }
+            } else if (ack == sndUna && unacked.isNotEmpty()) {
+                dupAcks++
+                if (dupAcks == 3) {
+                    lastProgress = System.nanoTime()
+                    send(unacked.first().second)
                 }
             }
         }
@@ -377,7 +487,7 @@ class GuestNet(private val ctx: Context, private val lan: Boolean, private val t
         /** Resend the oldest unacknowledged segment if the guest has been silent about it. */
         fun tick(now: Long) {
             synchronized(lock) {
-                if (dead || unacked.isEmpty() || now - lastProgress < 1_000_000_000L) return
+                if (dead || unacked.isEmpty() || now - lastProgress < 300_000_000L) return
                 lastProgress = now
                 send(unacked.first().second)
             }
@@ -392,15 +502,30 @@ class GuestNet(private val ctx: Context, private val lan: Boolean, private val t
 
     private fun synMss(p: ByteArray, off: Int, hdr: Int): Int {
         var i = off + 20
-        while (i + 1 < off + hdr) {
-            when (p[i].toInt()) {
-                0 -> return MTU - 40
-                1 -> i += 1
-                2 -> return u16(p, i + 2)
-                else -> i += maxOf(2, p[i + 1].toInt() and 0xff)
-            }
+        while (i < off + hdr) {
+            val kind = p[i].toInt() and 0xff
+            if (kind == 0) break
+            if (kind == 1) { i += 1; continue }
+            if (i + 1 >= off + hdr) break
+            val len = maxOf(2, p[i + 1].toInt() and 0xff)
+            if (kind == 2 && len == 4 && i + 3 < off + hdr) return u16(p, i + 2)
+            i += len
         }
         return 536
+    }
+
+    private fun synWscale(p: ByteArray, off: Int, hdr: Int): Int {
+        var i = off + 20
+        while (i < off + hdr) {
+            val kind = p[i].toInt() and 0xff
+            if (kind == 0) break
+            if (kind == 1) { i += 1; continue }
+            if (i + 1 >= off + hdr) break
+            val len = maxOf(2, p[i + 1].toInt() and 0xff)
+            if (kind == 3 && len == 3 && i + 2 < off + hdr) return minOf(14, p[i + 2].toInt() and 0xff)
+            i += len
+        }
+        return -1
     }
 
     private fun tcpIn(p: ByteArray, ihl: Int, total: Int, dst: Inet4Address) {
@@ -414,17 +539,25 @@ class GuestNet(private val ctx: Context, private val lan: Boolean, private val t
             if (total - ihl > 20 || flags and FIN != 0) reset(p, ihl, total, dst)   // unknown connection
             return
         }
+        val hdr = ((p[ihl + 12].toInt() and 0xf0) shr 4) * 4
         val conn = Tcp(sport, dst, dport, inbound = false)
         conn.rcvNxt = i32(p, ihl + 4) + 1
-        conn.mss = minOf(conn.mss, synMss(p, ihl, ((p[ihl + 12].toInt() and 0xf0) shr 4) * 4))
+        conn.mss = minOf(conn.mss, synMss(p, ihl, hdr))
+        val ws = synWscale(p, ihl, hdr)
+        if (ws >= 0) { conn.useWscale = true; conn.guestWscale = ws }
         conn.guestWnd = u16(p, ihl + 14)
         tcp[id] = conn
         Thread({
             val s = Socket()
             val ok = runCatching {
                 s.tcpNoDelay = true
+                runCatching { s.receiveBufferSize = 512 * 1024; s.sendBufferSize = 512 * 1024 }
                 // 10.0.2.2 is this app: its USB/IP server (UsbBridge) listens on the loopback only.
-                val target = if (dst.hostAddress == "10.0.2.2" && dport == UsbBridge.USBIP_PORT) InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)) else dst
+                val target = when {
+                    dst.hostAddress == "10.0.2.2" && dport == UsbBridge.USBIP_PORT -> InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+                    dst == dnsIp && dport == 53 -> currentDns()
+                    else -> dst
+                }
                 s.connect(InetSocketAddress(target, dport), 10_000)
             }.isSuccess
             synchronized(conn.lock) {
@@ -477,7 +610,8 @@ class GuestNet(private val ctx: Context, private val lan: Boolean, private val t
             if (peer !is Inet4Address) { runCatching { s.close() }; continue }
             val conn = Tcp(port, peer, s.port, inbound = true)
             conn.socket = s
-            runCatching { s.tcpNoDelay = true }
+            conn.useWscale = true
+            runCatching { s.tcpNoDelay = true; s.receiveBufferSize = 512 * 1024; s.sendBufferSize = 512 * 1024 }
             tcp[conn.id] = conn
             synchronized(conn.lock) { conn.segment(SYN, synMss = true) }
         }
@@ -485,7 +619,7 @@ class GuestNet(private val ctx: Context, private val lan: Boolean, private val t
 
     private fun ticker() {
         while (!closed) {
-            Thread.sleep(500)
+            Thread.sleep(if (tcp.isEmpty() && udp.isEmpty()) 2000L else 150L)
             val now = System.nanoTime()
             tcp.values.forEach { c ->
                 c.tick(now)
@@ -497,7 +631,9 @@ class GuestNet(private val ctx: Context, private val lan: Boolean, private val t
     }
 
     companion object {
-        const val MTU = 16384
+        const val MTU = 1500
+        private const val OUR_WSCALE = 6
+        private const val MAX_OUR_WND = 4 * 1024 * 1024
         private const val FIN = 1
         private const val SYN = 2
         private const val RST = 4

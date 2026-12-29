@@ -197,6 +197,9 @@ bool mode_snap(ModeSnap *s)
     return true;
 }
 
+ModeSnap g_last_modes = {};
+bool g_last_modes_valid = false;
+
 /* GET_EDID: one EDID 1.4 block. Its first detailed timing is 1280x720 at the phone's rate, with a raster that
  * gives that rate exactly; upstream reads it as the rate of every mode (ParseEdidTiming) and then puts its own
  * 1024x768 in its place (NormalizeHostEdid). So the EDID Windows keeps is the same whatever the rate or the
@@ -1035,6 +1038,7 @@ bool q_enable_cb(struct virtqueue *vq)
     queue_of(vq)->notify = true;
     return true;
 }
+
 void *q_detach_unused(struct virtqueue *) { return nullptr; }
 BOOLEAN q_is_interrupt_enabled(struct virtqueue *vq) { return queue_of(vq)->notify; }
 BOOLEAN q_has_buf(struct virtqueue *vq) { return queue_of(vq)->count != 0; }
@@ -1054,6 +1058,8 @@ int HwModeList(unsigned short *w, unsigned short *h, int max)
 {
     ModeSnap s;
     if (!mode_snap(&s)) return 0;
+    g_last_modes = s;
+    g_last_modes_valid = true;
     int n = 0;
     for (; n < (int)s.n && n < max; n++)
     {
@@ -1061,6 +1067,17 @@ int HwModeList(unsigned short *w, unsigned short *h, int max)
         h[n] = s.h[n];
     }
     return n;
+}
+
+bool HwModesChanged()
+{
+    ModeSnap s;
+    if (!mode_snap(&s)) return false;
+    if (!g_last_modes_valid) return true;
+    if (s.n != g_last_modes.n || s.hz != g_last_modes.hz) return true;
+    for (ULONG i = 0; i < s.n; i++)
+        if (s.w[i] != g_last_modes.w[i] || s.h[i] != g_last_modes.h[i]) return true;
+    return false;
 }
 
 /* HW_ESCAPE_BLT (hwchannel.cpp checked the caller's channel and, for STAGE, that the slot lies in one of its

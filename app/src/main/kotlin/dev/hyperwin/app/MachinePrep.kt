@@ -83,15 +83,15 @@ object MachinePrep {
         machine.prepared = false
         machine.save()
         fun build() = activity.contentResolver.openFileDescriptor(uri, "r").use { pfd ->
-            requireNotNull(pfd) { "Could not open ${machine.sourceName}" }
+            requireNotNull(pfd) { activity.getString(R.string.prep_error_open_iso, machine.sourceName) }
             nativePrepare(machine.json.absolutePath, pfd.fd, assets.absolutePath, progress)
         }
         var report = build()
         // The ISO is opened again by its path (wimlib reads windows of it), which for a file another app owns needs
         // "All files access": the picker's grant is not enough.
         if (report.startsWith("Could not open the ISO") && !FileShare.permitted()) {
-            progress.step(0, "Waiting for \"All files access\"…")
-            if (!waitForAllFiles(activity)) return "HyperWin needs \"All files access\" to read this ISO."
+            progress.step(0, activity.getString(R.string.prep_waiting_all_files))
+            if (!waitForAllFiles(activity)) return activity.getString(R.string.prep_need_all_files)
             report = build()
         }
         if (report == "ok") {
@@ -100,7 +100,7 @@ object MachinePrep {
             machine.prepared = true
             machine.save()
             Machine.setActive(activity, machine)
-            return "${machine.name} is ready. Boot Windows to start it."
+            return activity.getString(R.string.prep_machine_ready, machine.name)
         }
         return report
     }
@@ -118,11 +118,11 @@ object MachinePrep {
             val front = lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
             if (front && !wasFront) activity.runOnUiThread {
                 com.google.android.material.dialog.MaterialAlertDialogBuilder(activity)
-                    .setTitle("Allow All files access")
-                    .setMessage("HyperWin needs it to read this ISO. Turn it on, then come back: the build goes on by itself.")
+                    .setTitle(activity.getString(R.string.prep_all_files_title))
+                    .setMessage(activity.getString(R.string.prep_all_files_msg))
                     .setCancelable(false)
-                    .setNegativeButton("Cancel") { _, _ -> refused = true }
-                    .setPositiveButton("Open settings") { _, _ -> FileShare.askPermission(activity) }
+                    .setNegativeButton(activity.getString(R.string.common_cancel)) { _, _ -> refused = true }
+                    .setPositiveButton(activity.getString(R.string.prep_all_files_btn)) { _, _ -> FileShare.askPermission(activity) }
                     .show()
             }
             wasFront = front
@@ -138,7 +138,7 @@ object MachinePrep {
     fun patchGuest(ctx: android.content.Context, machine: Machine, progress: Progress): String {
         val dir = File(ctx.cacheDir, "patch-assets").apply { deleteRecursively(); mkdirs() }
         try {
-            progress.step(0, "Preparing update files…")
+            progress.step(0, ctx.getString(R.string.prep_preparing_updates))
             copyAssetTree(ctx, "machine/guest", File(dir, "guest"))
             copyAssetTree(ctx, "machine/drivers", File(dir, "drivers"))
             val report = nativePatchGuest(machine.disk.absolutePath, dir.absolutePath, progress)

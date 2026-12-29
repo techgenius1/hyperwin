@@ -217,6 +217,9 @@ struct Dev {
 #ifdef HWTRITON_UMD
     D3DKMT_HANDLE pq;             /* the paging queue and its read-only fence VA (triton/umd_triton.inc) */
     volatile const UINT64 *pq_fence_va;
+    HANDLE util_ctx;              /* optional Node 1 context for Task Manager GPU utilization telemetry */
+    uint64_t last_busy_us;
+    ULONGLONG last_util_tick;
     struct {                      /* a blt present's read-back sent, waiting for the FINISH that answers it */
         bool on;
         uint32_t slot, seq, w, h, pitch;
@@ -787,6 +790,45 @@ static void APIENTRY u_ClearRenderTargetView(D3D10DDI_HDEVICE hd, D3D10DDI_HREND
     call_async(b);
 }
 
+static void APIENTRY u_ClearView(D3D10DDI_HDEVICE hd, D3D11DDI_HANDLETYPE type, VOID *hview,
+                                 const FLOAT color[4], const D3D10_DDI_RECT *rects, UINT nrects)
+{
+    ulog_call("ClearView");
+    if (!hview) return;
+    if (type != D3D10DDI_HT_RENDERTARGETVIEW && type != D3D10DDI_HT_DEPTHSTENCILVIEW &&
+        type != D3D11DDI_HT_UNORDEREDACCESSVIEW)
+        return;
+    Obj *v = static_cast<Obj *>(hview);
+    if (!v->h) return;
+    if (v->view_of) shadow_written_elsewhere(v->view_of);
+    struct wbuf *b = begin(DV(hd)->hctx, v->h, HWD3D_OP_CLEAR_VIEW);
+    FLOAT col[4] = {0.f, 0.f, 0.f, 0.f};
+    if (color) memcpy(col, color, 16);
+    put(b, col, 16);
+    UINT cnt = rects ? nrects : 0;
+    if (cnt > 4096) cnt = 4096;
+    put32(b, cnt);
+    if (cnt) put(b, rects, cnt * (uint32_t)sizeof(D3D10_DDI_RECT));
+    call_async(b);
+}
+
+static void APIENTRY u_Discard(D3D10DDI_HDEVICE, D3D11DDI_HANDLETYPE type, VOID *h_res_or_view, const D3D10_DDI_RECT *, UINT)
+{
+    if (!h_res_or_view) return;
+    if (type == D3D10DDI_HT_RESOURCE) {
+        shadow_written_elsewhere(static_cast<Obj *>(h_res_or_view));
+    } else if (type == D3D10DDI_HT_RENDERTARGETVIEW || type == D3D10DDI_HT_DEPTHSTENCILVIEW ||
+               type == D3D10DDI_HT_SHADERRESOURCEVIEW || type == D3D11DDI_HT_UNORDEREDACCESSVIEW) {
+        Obj *v = static_cast<Obj *>(h_res_or_view);
+        if (v->view_of) shadow_written_elsewhere(v->view_of);
+    }
+}
+
+static void APIENTRY u_ShaderResourceViewReadAfterWriteHazard(D3D10DDI_HDEVICE, D3D10DDI_HSHADERRESOURCEVIEW, D3D10DDI_HRESOURCE)
+{
+    /* DXVK inserts barriers automatically between RTV writes and SRV reads. */
+}
+
 static void APIENTRY u_ResourceCopy(D3D10DDI_HDEVICE hd, D3D10DDI_HRESOURCE dst, D3D10DDI_HRESOURCE src)
 {
     shadow_written_elsewhere(OB(dst));
@@ -801,6 +843,9 @@ static BOOL APIENTRY u_Flush(D3D10DDI_HDEVICE hd, UINT)
 {
     ulog_call("Flush");
     call_async_flush(cx(DV(hd), HMX_ID3D11DeviceContext_Flush));
+#ifdef HWTRITON_UMD
+    hwt_report_gpu_util(DV(hd), false);
+#endif
     return TRUE;
 }
 
@@ -2931,8 +2976,12 @@ template <class A> struct Same<A, A> { static constexpr bool v = true; };
 template <class Tbl> static void fill_device_funcs(Tbl *t)
 {
 #include "umd_tables.inc"
-    if constexpr (Same<Tbl, D3D11_1DDI_DEVICEFUNCS>::v || Same<Tbl, D3DWDDM1_3DDI_DEVICEFUNCS>::v)
+    if constexpr (Same<Tbl, D3D11_1DDI_DEVICEFUNCS>::v || Same<Tbl, D3DWDDM1_3DDI_DEVICEFUNCS>::v) {
         t->pfnCheckDirectFlipSupport = u_CheckDirectFlipSupport;
+        t->pfnClearView = u_ClearView;
+        t->pfnDiscard = u_Discard;
+    }
+    t->pfnShaderResourceViewReadAfterWriteHazard = u_ShaderResourceViewReadAfterWriteHazard;
     t->pfnDestroyResource = u_DestroyResource;
     t->pfnCalcPrivateRenderTargetViewSize = u_CalcPrivateRenderTargetViewSize;
     t->pfnCreateRenderTargetView = u_CreateRenderTargetView;
@@ -3465,6 +3514,7 @@ static HRESULT kernel_present(Dev *d, Obj *src, Obj *dst, void *dxgi_context, bo
     }
 #ifdef HWTRITON_UMD
     else hwt_blt_commit(d, nullptr);
+    hwt_report_gpu_util(d, false);
 #endif
     if (prof) QueryPerformanceCounter(&t1);
     ulog_call("kernel present");
@@ -5254,6 +5304,14 @@ static HRESULT APIENTRY a_GetCaps(D3D10DDI_HADAPTER, const D3D10_2DDIARG_GETCAPS
         if (c->DataSize >= 4) *static_cast<UINT *>(c->pData) = D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_0) |
                                                                  D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_1) |
                                                                  D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_11_0);
+        break;
+    case D3D11_1DDICAPS_D3D11_OPTIONS:
+        /* OutputMergerLogicOp and AssignDebugBinarySupport stay FALSE (zeroed above). */
+        break;
+    case D3D11_1DDICAPS_ARCHITECTURE_INFO:
+        if (c->DataSize >= sizeof(D3D11_1DDI_ARCHITECTURE_INFO_DATA)) {
+            static_cast<D3D11_1DDI_ARCHITECTURE_INFO_DATA *>(c->pData)->TileBasedDeferredRenderer = TRUE;
+        }
         break;
     default:
         break;  /* zeroes: no optional feature */
